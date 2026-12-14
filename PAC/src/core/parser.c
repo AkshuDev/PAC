@@ -1509,18 +1509,10 @@ static ASTNode* parse_identifier(Parser* p, bool only_macros, bool add_macros, c
 		ASTNode* node = NULL;
 
 		if (m->type == MACRO_TYPE_USER_MACRO) {
-			bool hex = false;
 			bool octal = false;
-			bool binary = false;
 			if (str[0] != '\0') {
-				if (str[0] == '0' && (str[1] == 'x' || str[1] == 'X')) {
+				if (str[0] == '0' && str[1] == 'o') {
 					str = value + 2;
-					hex = true;
-				} else if (str[0] == '0' && (str[1] == 'b' || str[1] == 'B')) {
-					str = value + 2;
-					binary = true;
-				} else if (str[0] == '0' && (str[1] >= '0' && str[1] <= '7')) {
-					str = value + 1;
 					octal = true;
 				}
 			}
@@ -1528,7 +1520,7 @@ static ASTNode* parse_identifier(Parser* p, bool only_macros, bool add_macros, c
 			
 			if (is_sdigit(str) || (str[0] == '-' && is_sdigit(str + 1))) {
 				node->literal.type = LIT_INT;
-				node->literal.int_val.value = (uint64_t)strtoull(str, NULL, hex ? 16 : octal ? 8 : binary ? 2 : 10);
+				node->literal.int_val.value = (uint64_t)strtoull(str, NULL, octal ? 8 : 0);
 				node->literal.int_val.neg = false;
 			} else {
 				node->literal.type = LIT_STRING;

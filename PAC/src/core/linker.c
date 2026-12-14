@@ -60,6 +60,11 @@ typedef struct {
 } ObjectSymbol;
 
 typedef struct {
+	const char* name;
+	Elf64_Sym sym;
+} SharedSymbol;
+
+typedef struct {
     InSection* sections;
     size_t section_count;
 
@@ -77,6 +82,18 @@ typedef struct {
 
 	size_t data_len;
 } ObjectFile;
+
+typedef struct {
+    SharedSymbol* symbols;
+    size_t symbol_count;
+
+    char* dynstr;
+
+    char* data;
+	char* name;
+
+	size_t data_len;
+} SharedLibrary;
 
 typedef struct {
     char** names;
@@ -316,6 +333,10 @@ static bool verify_raw_ofile(const char* name, char* data, size_t size, bool pri
 		return false;
 	}
 
+	if (ehdr->e_ehsize != sizeof(Elf64_Ehdr)) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 File '%s' has invalid header size!\n" COLOR_RESET, name);
+		return false;
+	}
 	if (ehdr->e_type != ET_REL) {
 		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 File '%s' isnt a object file!\n" COLOR_RESET, name);
 		return false;
@@ -351,7 +372,7 @@ static bool verify_raw_ofile(const char* name, char* data, size_t size, bool pri
 		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Object File '%s' contains invalid section count!\n" COLOR_RESET, name);
 		return false;
 	}
-	if (ehdr->e_shoff + ehdr->e_shnum * sizeof(Elf64_Shdr) > size) {
+	if (ehdr->e_shnum > (size - ehdr->e_shoff) / sizeof(Elf64_Shdr)) {
 		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Object File '%s' contains invalid section offset!\n" COLOR_RESET, name);
 		return false;
 	}
@@ -364,38 +385,38 @@ static bool verify_raw_ofile(const char* name, char* data, size_t size, bool pri
 	size_t sh_start = ehdr->e_shoff;
 	size_t sh_end = sh_start + (ehdr->e_shnum*sizeof(Elf64_Shdr));
 
-	Elf64_Shdr* shdrs = (Elf64_Shdr*)(data + ehdr->e_shoff);
 	for (Elf64_Half i = 0; i < ehdr->e_shnum; i++) {
-		Elf64_Shdr* sh = &shdrs[i];
+		Elf64_Shdr sh;
+		memcpy(&sh, ((uint8_t*)data + ehdr->e_shoff) + (i*sizeof(Elf64_Shdr)), sizeof(sh));
 
-		if (sh->sh_type != SHT_NOBITS && sh->sh_type != SHT_NULL) {
-			if (sh->sh_offset > size || sh->sh_offset < sizeof(Elf64_Ehdr) || (sh->sh_offset > sh_start && sh->sh_offset < sh_end)) {
+		if (sh.sh_type != SHT_NOBITS && sh.sh_type != SHT_NULL) {
+			if (sh.sh_offset > size || sh.sh_offset < sizeof(Elf64_Ehdr) || (sh.sh_offset > sh_start && sh.sh_offset < sh_end)) {
 				if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Object File '%s' contains invalid data offset! (in section %d)\n" COLOR_RESET, name, i);
 				return false;
 			}
 
-			if (sh->sh_size > UINT64_MAX - sh->sh_offset) {
+			if (sh.sh_size > UINT64_MAX - sh.sh_offset) {
 				if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Object File '%s' contains invalid data size! (in section %d)\n" COLOR_RESET, name, i);
 				return false;
 			}
-			if (sh->sh_size + sh->sh_offset > size) {
+			if (sh.sh_size + sh.sh_offset > size) {
 				if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Object File '%s' contains invalid data offset or size! (in section %d)\n" COLOR_RESET, name, i);
 				return false;
 			}
 
-			if (sh->sh_link >= ehdr->e_shnum) {
+			if (sh.sh_link >= ehdr->e_shnum) {
 				if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Object File '%s' contains invalid section link! (in section %d)\n" COLOR_RESET, name, i);
 				return false;
 			}
 
-			if (sh->sh_addralign > 1 && (sh->sh_addralign & (sh->sh_addralign - 1)) != 0) {
+			if (sh.sh_addralign > 1 && (sh.sh_addralign & (sh.sh_addralign - 1)) != 0) {
 				if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Object File '%s' contains invalid alignment! (in section %d)\n" COLOR_RESET, name, i);
 				return false;
 			}
 
-			switch (sh->sh_type) {
+			switch (sh.sh_type) {
 				case SHT_SYMTAB: {
-					if (sh->sh_entsize != sizeof(Elf64_Sym)) {
+					if (sh.sh_entsize != sizeof(Elf64_Sym)) {
 						if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Object File '%s' contains invalid entry size! (in section %d)\n" COLOR_RESET, name, i);
 						return false;
 					}
@@ -403,7 +424,7 @@ static bool verify_raw_ofile(const char* name, char* data, size_t size, bool pri
 					break;
 				}
 				case SHT_REL: {
-					if (sh->sh_entsize != sizeof(Elf64_Rel)) {
+					if (sh.sh_entsize != sizeof(Elf64_Rel)) {
 						if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Object File '%s' contains invalid entry size! (in section %d)\n" COLOR_RESET, name, i);
 						return false;
 					}
@@ -411,7 +432,7 @@ static bool verify_raw_ofile(const char* name, char* data, size_t size, bool pri
 					break;
 				}
 				case SHT_RELA: {
-					if (sh->sh_entsize != sizeof(Elf64_Rela)) {
+					if (sh.sh_entsize != sizeof(Elf64_Rela)) {
 						if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Object File '%s' contains invalid entry size! (in section %d)\n" COLOR_RESET, name, i);
 						return false;
 					}
@@ -419,7 +440,7 @@ static bool verify_raw_ofile(const char* name, char* data, size_t size, bool pri
 					break;
 				}
 				case SHT_RELR: {
-					if (sh->sh_entsize != sizeof(Elf64_Relr)) {
+					if (sh.sh_entsize != sizeof(Elf64_Relr)) {
 						if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Object File '%s' contains invalid entry size! (in section %d)\n" COLOR_RESET, name, i);
 						return false;
 					}
@@ -433,6 +454,358 @@ static bool verify_raw_ofile(const char* name, char* data, size_t size, bool pri
 	}
 
 	skip_section_verification: {}
+	return true;
+}
+
+__attribute__((unused))
+static bool verify_shared_library_elf64(const char* name, char* data, size_t size, bool print_error) {
+	if (!data) return false;
+	if (size < sizeof(Elf64_Ehdr)) return false;
+
+	Elf64_Ehdr* ehdr = (Elf64_Ehdr*)data;
+	if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: File '%s' doesn't contain valid ELF Magic!\n" COLOR_RESET, name);
+		return false;
+	}
+	if (ehdr->e_ident[EI_CLASS] != ELFCLASS64) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF File '%s' is not a ELF64 file!\n" COLOR_RESET, name);
+		return false;
+	}
+	if (ehdr->e_ident[EI_DATA] != ELFDATA2LSB) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 File '%s' doesn't use Little-Endian!\n" COLOR_RESET, name);
+		return false;
+	}
+	if (ehdr->e_ident[EI_VERSION] != EV_CURRENT) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 File '%s' doesn't use supported ELF version!\n" COLOR_RESET, name);
+		return false;
+	}
+
+	if (ehdr->e_ehsize != sizeof(Elf64_Ehdr)) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 File '%s' has invalid header size!\n" COLOR_RESET, name);
+		return false;
+	}
+	if (ehdr->e_type != ET_DYN) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 File '%s' isnt a shared library!\n" COLOR_RESET, name);
+		return false;
+	}
+	if (ehdr->e_machine == EM_NONE) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' specifies an unknown machine!\n" COLOR_RESET, name);
+		return false;
+	}
+	if (ehdr->e_version != EV_CURRENT) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' doesn't use supported ELF version!\n" COLOR_RESET, name);
+		return false;
+	}
+
+	if (ehdr->e_phnum == PN_XNUM){
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' uses unsupported Extended Program Header numbering!\n" COLOR_RESET, name);
+		return false;
+	}
+	if (ehdr->e_phnum == 0) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' doesn't contain any program headers!\n" COLOR_RESET, name);
+		return false;
+	}
+
+	if (ehdr->e_phentsize != sizeof(Elf64_Phdr)) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' specifies invalid Program Header size!\n" COLOR_RESET, name);
+		return false;
+	}
+	if (ehdr->e_phoff >= size) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid Program Header offset!\n" COLOR_RESET, name);
+		return false;
+	}
+	if (ehdr->e_phnum > (UINT64_MAX - ehdr->e_phoff) / sizeof(Elf64_Phdr)) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid program header count!\n" COLOR_RESET, name);
+		return false;
+	}
+	if (ehdr->e_phnum > (size - ehdr->e_phoff) / sizeof(Elf64_Phdr)) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid program header offset!\n" COLOR_RESET, name);
+		return false;
+	}
+
+	Elf64_Phdr phdr_dynamic = {0};
+	size_t phdr_load_count = 0;
+	size_t phdr_dyn_count = 0;
+
+	for (Elf64_Half i = 0; i < ehdr->e_phnum; i++) {
+		Elf64_Phdr p;
+		memcpy(&p, ((uint8_t*)data + ehdr->e_phoff) + (i*sizeof(Elf64_Phdr)), sizeof(p));
+
+		if (p.p_type != PT_NULL) {
+			if (p.p_filesz > UINT64_MAX - p.p_offset) {
+				if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid data size! (in program header %d)\n" COLOR_RESET, name, i);
+				return false;
+			}
+			if (p.p_filesz + p.p_offset > size) {
+				if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid data offset or size! (in program header %d)\n" COLOR_RESET, name, i);
+				return false;
+			}
+
+			if (p.p_memsz > UINT64_MAX - p.p_vaddr) {
+				if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains overflowing memory size! (in program header %d)\n" COLOR_RESET, name, i);
+				return false;
+			}
+			if (p.p_filesz > p.p_memsz) {
+				if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid file/memory! (in program header %d)\n" COLOR_RESET, name, i);
+				return false;
+			}
+
+			if (p.p_align > 1) {
+				if ((p.p_vaddr % p.p_align != p.p_offset % p.p_align)) {
+					if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid alignment usage! (in program header %d)\n" COLOR_RESET, name, i);
+					return false;
+				}
+				if ((p.p_align & (p.p_align - 1)) != 0) {
+					if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid alignment! (in program header %d)\n" COLOR_RESET, name, i);
+					return false;
+				}
+			}
+
+			switch (p.p_type) {
+				case PT_LOAD: phdr_load_count++; break;
+				case PT_PHDR: {
+					if (p.p_offset != ehdr->e_phoff || p.p_filesz < ehdr->e_phnum * sizeof(Elf64_Phdr)) {
+						if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid PT_PHDR! (in program header %d)\n" COLOR_RESET, name, i);
+						return false;
+					}
+					
+					break;
+				}
+				case PT_DYNAMIC: {
+					phdr_dyn_count++;
+					if (phdr_dyn_count > 1) {
+						if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains multiple PT_DYNAMIC headers! (in program header %d)\n" COLOR_RESET, name, i);
+						return false;
+					}
+
+					if (p.p_filesz % sizeof(Elf64_Dyn) != 0) {
+						if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid PT_DYNAMIC headers! (in program header %d)\n" COLOR_RESET, name, i);
+						return false;
+					}
+
+					phdr_dynamic = p;
+					break;
+				}
+
+				default: break;
+			}
+		}
+	}
+
+	if (phdr_load_count < 1) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains no PT_LOAD headers!\n" COLOR_RESET, name);
+		return false;
+	}
+	if (phdr_dyn_count < 1) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains no PT_DYNAMIC header!\n" COLOR_RESET, name);
+		return false;
+	}
+
+	bool phdr_dynamic_in_load = false;
+    for (size_t i = 0; i < ehdr->e_phnum; i++) {
+        Elf64_Phdr p;
+        memcpy(&p, (data+ehdr->e_phoff) + (i*sizeof(Elf64_Phdr)), sizeof(p));
+        if (p.p_type != PT_LOAD) continue;
+
+        bool data_contained_in_load = (
+			(phdr_dynamic.p_offset >= p.p_offset) &&
+			(phdr_dynamic.p_filesz <= p.p_filesz) &&
+			(phdr_dynamic.p_offset - p.p_offset <= p.p_filesz - phdr_dynamic.p_filesz)
+		);
+        bool memory_contained_in_load = (
+            (phdr_dynamic.p_vaddr >= p.p_vaddr) &&
+            (phdr_dynamic.p_memsz <= p.p_memsz) &&
+            (phdr_dynamic.p_vaddr - p.p_vaddr <= p.p_memsz - phdr_dynamic.p_memsz)
+		);
+
+        bool mapping_match = (phdr_dynamic.p_offset - p.p_offset) == (phdr_dynamic.p_vaddr - p.p_vaddr);
+        if (data_contained_in_load && memory_contained_in_load && mapping_match) {
+            phdr_dynamic_in_load = true;
+            break;
+        }
+    }
+
+	if (!phdr_dynamic_in_load) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains PT_DYNAMIC outside of its respective PT_LOAD header\n" COLOR_RESET, name);
+		return false;
+	}
+
+	return true;
+}
+
+__attribute__((unused))
+static bool verify_shared_library_elf32(const char* name, char* data, size_t size, bool print_error) {
+	if (!data) return false;
+	if (size < sizeof(Elf32_Ehdr)) return false;
+
+	Elf32_Ehdr* ehdr = (Elf32_Ehdr*)data;
+	if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: File '%s' doesn't contain valid ELF Magic!\n" COLOR_RESET, name);
+		return false;
+	}
+	if (ehdr->e_ident[EI_CLASS] != ELFCLASS32) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF File '%s' is not a ELF32 file!\n" COLOR_RESET, name);
+		return false;
+	}
+	if (ehdr->e_ident[EI_DATA] != ELFDATA2LSB) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 File '%s' doesn't use Little-Endian!\n" COLOR_RESET, name);
+		return false;
+	}
+	if (ehdr->e_ident[EI_VERSION] != EV_CURRENT) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 File '%s' doesn't use supported ELF version!\n" COLOR_RESET, name);
+		return false;
+	}
+
+	if (ehdr->e_ehsize != sizeof(Elf32_Ehdr)) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 File '%s' has invalid header size!\n" COLOR_RESET, name);
+		return false;
+	}
+	if (ehdr->e_type != ET_DYN) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 File '%s' isnt a shared library!\n" COLOR_RESET, name);
+		return false;
+	}
+	if (ehdr->e_machine == EM_NONE) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' specifies an unknown machine!\n" COLOR_RESET, name);
+		return false;
+	}
+	if (ehdr->e_version != EV_CURRENT) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' doesn't use supported ELF version!\n" COLOR_RESET, name);
+		return false;
+	}
+
+	if (ehdr->e_phnum == PN_XNUM){
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' uses unsupported Extended Program Header numbering!\n" COLOR_RESET, name);
+		return false;
+	}
+	if (ehdr->e_phnum == 0) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' doesn't contain any program headers!\n" COLOR_RESET, name);
+		return false;
+	}
+
+	if (ehdr->e_phentsize != sizeof(Elf32_Phdr)) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' specifies invalid Program Header size!\n" COLOR_RESET, name);
+		return false;
+	}
+	if (ehdr->e_phoff >= size) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' contains invalid Program Header offset!\n" COLOR_RESET, name);
+		return false;
+	}
+	if (ehdr->e_phnum > (UINT64_MAX - ehdr->e_phoff) / sizeof(Elf32_Phdr)) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' contains invalid program header count!\n" COLOR_RESET, name);
+		return false;
+	}
+	if (ehdr->e_phnum > (size - ehdr->e_phoff) / sizeof(Elf32_Phdr)) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' contains invalid program header offset!\n" COLOR_RESET, name);
+		return false;
+	}
+
+	Elf32_Phdr phdr_dynamic = {0};
+	size_t phdr_load_count = 0;
+	size_t phdr_dyn_count = 0;
+
+	for (Elf32_Half i = 0; i < ehdr->e_phnum; i++) {
+		Elf32_Phdr p;
+		memcpy(&p, ((uint8_t*)data + ehdr->e_phoff) + (i*sizeof(Elf32_Phdr)), sizeof(p));
+
+		if (p.p_type != PT_NULL) {
+			if (p.p_filesz > UINT32_MAX - p.p_offset) {
+				if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' contains invalid data size! (in program header %d)\n" COLOR_RESET, name, i);
+				return false;
+			}
+			if (p.p_filesz + p.p_offset > size) {
+				if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' contains invalid data offset or size! (in program header %d)\n" COLOR_RESET, name, i);
+				return false;
+			}
+
+			if (p.p_memsz > UINT32_MAX - p.p_vaddr) {
+				if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' contains overflowing memory size! (in program header %d)\n" COLOR_RESET, name, i);
+				return false;
+			}
+			if (p.p_filesz > p.p_memsz) {
+				if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' contains invalid file/memory! (in program header %d)\n" COLOR_RESET, name, i);
+				return false;
+			}
+
+			if (p.p_align > 1) {
+				if ((p.p_vaddr % p.p_align != p.p_offset % p.p_align)) {
+					if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' contains invalid alignment usage! (in program header %d)\n" COLOR_RESET, name, i);
+					return false;
+				}
+				if ((p.p_align & (p.p_align - 1)) != 0) {
+					if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' contains invalid alignment! (in program header %d)\n" COLOR_RESET, name, i);
+					return false;
+				}
+			}
+
+			switch (p.p_type) {
+				case PT_LOAD: phdr_load_count++; break;
+				case PT_PHDR: {
+					if (p.p_offset != ehdr->e_phoff || p.p_filesz < ehdr->e_phnum * sizeof(Elf32_Phdr)) {
+						if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' contains invalid PT_PHDR! (in program header %d)\n" COLOR_RESET, name, i);
+						return false;
+					}
+					
+					break;
+				}
+				case PT_DYNAMIC: {
+					phdr_dyn_count++;
+					if (phdr_dyn_count > 1) {
+						if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' contains multiple PT_DYNAMIC headers! (in program header %d)\n" COLOR_RESET, name, i);
+						return false;
+					}
+
+					if (p.p_filesz % sizeof(Elf32_Dyn) != 0) {
+						if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' contains invalid PT_DYNAMIC headers! (in program header %d)\n" COLOR_RESET, name, i);
+						return false;
+					}
+
+					phdr_dynamic = p;
+					break;
+				}
+
+				default: break;
+			}
+		}
+	}
+
+	if (phdr_load_count < 1) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' contains no PT_LOAD headers!\n" COLOR_RESET, name);
+		return false;
+	}
+	if (phdr_dyn_count < 1) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' contains no PT_DYNAMIC header!\n" COLOR_RESET, name);
+		return false;
+	}
+
+	bool phdr_dynamic_in_load = false;
+    for (size_t i = 0; i < ehdr->e_phnum; i++) {
+        Elf32_Phdr p;
+        memcpy(&p, (data+ehdr->e_phoff) + (i*sizeof(Elf32_Phdr)), sizeof(p));
+        if (p.p_type != PT_LOAD) continue;
+
+        bool data_contained_in_load = (
+			(phdr_dynamic.p_offset >= p.p_offset) &&
+			(phdr_dynamic.p_filesz <= p.p_filesz) &&
+			(phdr_dynamic.p_offset - p.p_offset <= p.p_filesz - phdr_dynamic.p_filesz)
+		);
+        bool memory_contained_in_load = (
+            (phdr_dynamic.p_vaddr >= p.p_vaddr) &&
+            (phdr_dynamic.p_memsz <= p.p_memsz) &&
+            (phdr_dynamic.p_vaddr - p.p_vaddr <= p.p_memsz - phdr_dynamic.p_memsz)
+		);
+
+        bool mapping_match = (phdr_dynamic.p_offset - p.p_offset) == (phdr_dynamic.p_vaddr - p.p_vaddr);
+        if (data_contained_in_load && memory_contained_in_load && mapping_match) {
+            phdr_dynamic_in_load = true;
+            break;
+        }
+    }
+
+	if (!phdr_dynamic_in_load) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' contains PT_DYNAMIC outside of its respective PT_LOAD header\n" COLOR_RESET, name);
+		return false;
+	}
+
 	return true;
 }
 
@@ -782,7 +1155,7 @@ static bool resolve_extern_symbols(ObjectFile* objfiles, size_t objfile_count) {
 	return true;
 }
 
-static bool pac_link_elf64(char* entry, char* outfile, char** input_files, size_t input_file_count, size_t base_vaddr) {
+static bool pac_link_elf64(char* entry, char* outfile, char** input_files, size_t input_file_count, LinkerArgs args) {
     if (!input_files || input_file_count == 0 || !outfile) {
         fprintf(stderr, COLOR_RED "Linker Error: No input/output files provided!\n" COLOR_RESET);
         return false;
@@ -812,7 +1185,7 @@ static bool pac_link_elf64(char* entry, char* outfile, char** input_files, size_
 	}
 
     size_t section_count = order.count;
-    size_t vaddr = base_vaddr + PAGE_SIZE;
+    size_t vaddr = args.base_vaddr + PAGE_SIZE;
     size_t file_off = sizeof(Elf64_Ehdr) + (total_sections * sizeof(Elf64_Shdr));
 
     // Precompute all addresses
@@ -940,7 +1313,7 @@ static bool pac_link_elf64(char* entry, char* outfile, char** input_files, size_
 
 	// Pass-2 to fix Section Offsets and Virtual Addresses
 	file_off = sizeof(Elf64_Ehdr) + (total_sections * sizeof(Elf64_Shdr)) + (phdr_count * sizeof(Elf64_Phdr));
-	vaddr = base_vaddr + PAGE_SIZE;
+	vaddr = args.base_vaddr + PAGE_SIZE;
 	fix_outsections_addresses_n_offsets(&order, outsecs, objfiles, objfile_count, &vaddr, &file_off);
 
 	// Resolve Relocations
@@ -1417,7 +1790,7 @@ static bool pac_link_elf64(char* entry, char* outfile, char** input_files, size_
     return true;
 }
 
-static bool pac_link_elf32(char* entry, char* outfile, char** input_files, size_t input_file_count, size_t base_vaddr) {
+static bool pac_link_elf32(char* entry, char* outfile, char** input_files, size_t input_file_count, LinkerArgs args) {
     if (!input_files || input_file_count == 0 || !outfile) {
         fprintf(stderr, COLOR_RED "Linker Error: No input/output files provided!\n" COLOR_RESET);
         return false;
@@ -1446,7 +1819,7 @@ static bool pac_link_elf32(char* entry, char* outfile, char** input_files, size_
 	}
 
     size_t section_count = order.count;
-    size_t vaddr = base_vaddr + PAGE_SIZE;
+    size_t vaddr = args.base_vaddr + PAGE_SIZE;
     size_t file_off = sizeof(Elf64_Ehdr) + (total_sections * sizeof(Elf64_Shdr));
 
     // Precompute all addresses
@@ -1573,7 +1946,7 @@ static bool pac_link_elf32(char* entry, char* outfile, char** input_files, size_
 
 	// Pass-2 to fix Section Offsets and Virtual Addresses
 	file_off = sizeof(Elf32_Ehdr) + (total_sections * sizeof(Elf32_Shdr)) + (phdr_count * sizeof(Elf32_Phdr));
-	vaddr = base_vaddr + PAGE_SIZE;
+	vaddr = args.base_vaddr + PAGE_SIZE;
 	fix_outsections_addresses_n_offsets(&order, outsecs, objfiles, objfile_count, &vaddr, &file_off);
 
 	// Resolve Relocations
@@ -2050,14 +2423,14 @@ static bool pac_link_elf32(char* entry, char* outfile, char** input_files, size_
     return true;
 }
 
-static bool pac_link_binary(char* entry, char* outfile, char** input_files, size_t input_file_count, size_t base_vaddr) {
+static bool pac_link_binary(char* entry, char* outfile, char** input_files, size_t input_file_count, LinkerArgs args) {
 	if (!input_files || input_file_count == 0 || !outfile) {
         fprintf(stderr, COLOR_RED "Linker Error: No input/output files provided!\n" COLOR_RESET);
         return false;
     }
-	if (base_vaddr != 0) {
-		fprintf(stderr, COLOR_YELLOW "Linker Warning: Using base virtual address as '0' and not '0x%llX' [Reason: Using binary format]\n" COLOR_RESET, (unsigned long long)base_vaddr);
-		base_vaddr = 0;
+	if (args.base_vaddr != 0) {
+		fprintf(stderr, COLOR_YELLOW "Linker Warning: Using base virtual address as '0' and not '0x%llX' [Reason: Using binary format]\n" COLOR_RESET, (unsigned long long)args.base_vaddr);
+		args.base_vaddr = 0;
 	}
 	if (entry) {
 		fprintf(stderr, COLOR_YELLOW "Linker Warning: Using first byte as entry and not '%s' [Reason: Using binary format]\n" COLOR_RESET, entry);
@@ -2086,7 +2459,7 @@ static bool pac_link_binary(char* entry, char* outfile, char** input_files, size
 	}
 
     size_t section_count = order.count;
-    size_t vaddr = base_vaddr;
+    size_t vaddr = args.base_vaddr;
     size_t file_off = 0;
 
     // Precompute all addresses
@@ -2214,7 +2587,7 @@ static uint16_t elf_machine_to_pe(uint16_t machine, uint8_t elf_class) {
     }
 }
 
-static bool pac_link_pe64(char* entry, char* outfile, char** input_files, size_t input_file_count, size_t base_vaddr) {
+static bool pac_link_pe64(char* entry, char* outfile, char** input_files, size_t input_file_count, LinkerArgs args) {
     if (!input_files || input_file_count == 0 || !outfile) {
         fprintf(stderr, COLOR_RED "Linker Error: No input/output files provided!\n" COLOR_RESET);
         return false;
@@ -2406,7 +2779,7 @@ static bool pac_link_pe64(char* entry, char* outfile, char** input_files, size_t
 	optional_hdr.size_of_uninit_data = data_uninit_size;
 	optional_hdr.addr_of_entry = entry_vaddr;
 	optional_hdr.base_of_code = base_of_code;
-	optional_hdr.image_base = base_vaddr;
+	optional_hdr.image_base = args.base_vaddr;
 	optional_hdr.section_alignment = PAGE_SIZE;
 	optional_hdr.file_alignment = outsecs[0].memalign; // Since all sections have constant alignment (passed param to computation function)
 	optional_hdr.major_os_version = 10;
@@ -2543,31 +2916,31 @@ static bool pac_link_pe64(char* entry, char* outfile, char** input_files, size_t
     return true;
 }
 
-bool pac_link(char* entry, char* outfile, char** input_files, size_t input_file_count, LinkerFormat outformat, size_t base_vaddr) {
+bool pac_link(char* entry, char* outfile, char** input_files, size_t input_file_count, LinkerArgs args) {
 	if (!input_files || input_file_count == 0 || !outfile) {
         fprintf(stderr, COLOR_RED "Linker Error: No input files provided!\n" COLOR_RESET);
         return false;
     }
 
 	bool out = false;
-    switch (outformat) {
+    switch (args.out_format) {
         case ELF64:
-            out = pac_link_elf64(entry, outfile, input_files, input_file_count, base_vaddr);
+            out = pac_link_elf64(entry, outfile, input_files, input_file_count, args);
 			break;
 		case ELF32:
-            out = pac_link_elf32(entry, outfile, input_files, input_file_count, base_vaddr);
+            out = pac_link_elf32(entry, outfile, input_files, input_file_count, args);
 			break;
 		case BINARY:
-			return pac_link_binary(entry, outfile, input_files, input_file_count, base_vaddr); // DO NOT MAKE BINARY EXECUTABLE
+			return pac_link_binary(entry, outfile, input_files, input_file_count, args); // DO NOT MAKE BINARY EXECUTABLE
 		case WIN64:
 			fprintf(stderr, COLOR_YELLOW "Linker Warning: This output format is not fully working, and is under heavy development. Use wisely!\n" COLOR_RESET);
-			out = pac_link_pe64(entry, outfile, input_files, input_file_count, base_vaddr);
+			out = pac_link_pe64(entry, outfile, input_files, input_file_count, args);
 			break;
 		case WIN32:
-			fprintf(stderr, COLOR_RED "Linker Error: Link Format '%s' is not yet implemented!\n" COLOR_RESET, linker_format_to_str(outformat));
+			fprintf(stderr, COLOR_RED "Linker Error: Link Format '%s' is not yet implemented!\n" COLOR_RESET, linker_format_to_str(args.out_format));
             return false;
         default:
-            fprintf(stderr, COLOR_RED "Linker Error: Unknown/Unsupported Link Format '%s'\n" COLOR_RESET, linker_format_to_str(outformat));
+            fprintf(stderr, COLOR_RED "Linker Error: Unknown/Unsupported Link Format '%s'\n" COLOR_RESET, linker_format_to_str(args.out_format));
             return false;
     }
 	if (!out) return false;

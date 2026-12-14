@@ -20,13 +20,16 @@
 typedef struct {
     char* output_file;
     char** input_files;
-    int input_count;
+    size_t input_count;
+
 	char** inc_dirs;
-	int inc_dirs_count;
-    bool verbose;
+	size_t inc_dirs_count;
+    
+	enum Architecture arch;
+    size_t bits;
+
+	bool verbose;
     bool debug_symbols;
-    enum Architecture arch;
-    int bits;
     bool lexout;
     bool parseout;
     bool asmout;
@@ -34,9 +37,9 @@ typedef struct {
     bool only_asm;
 	bool only_link;
     bool unlocked;
-    size_t base;
+
     char* entry_label;
-    LinkerFormat linkformat;
+	LinkerArgs linker_args;
 } Args;
 
 static Args args = {0};
@@ -63,8 +66,9 @@ static void print_usage(const char* prog) {
     printf("\t-e, --entry               Provide Entry Label/Function (default: The first Label/Function)\n");
     printf("\t-f, --format <elf64/elf32/win64/win32/binary> Target output format (default: elf64)\n");
 	printf("\t-I, --includes <dir>      Provide include directories for the assembly files\n");
+	printf("\t-l, --link <name>         Link with the following library\n");
     printf("\t--unlock                  Allows the use of privilaged instructions\n");
-	printf("\t--err-info <code> Get Information on any PAC Status/Exit Code\n");
+	printf("\t--err-info <code>         Get Information on any PAC Status/Exit Code\n");
 }
 
 static bool parse_args(int argc, char** argv, Args* args) {
@@ -85,21 +89,27 @@ static bool parse_args(int argc, char** argv, Args* args) {
     args->lexout = false;
     args->parseout = false;
     args->asmout = false;
-	args->inc_dirs = (char**)calloc(4, sizeof(char*));
+	args->inc_dirs = NULL;
 	args->inc_dirs_count = 0;
     #ifdef __WIN32
-    args->base = 0x140000000;
+    args->linker_args.base_vaddr = 0x140000000;
     #else
-    args->base = 0x400000;
+    args->linker_args.base_vaddr = 0x400000;
     #endif
     args->savetemps = false;
     args->entry_label = NULL;
-    args->linkformat = ELF64;
+    args->linker_args.out_format = ELF64;
     args->only_asm = false;
 	args->only_link = false;
     args->unlocked = false;
+	args->linker_args.libs_to_link = NULL;
+	args->linker_args.libs_to_link_count = 0;
 
-	int inc_dir_cap = 4;
+	size_t inc_dir_cap = 0;
+	size_t libs_to_link_cap = 0;
+
+	enum PAC_Errors cleanup_n_exit_retcode = PAC_Success;
+	bool cleanup_n_exit_normalret = false;
 
     // Define long options
     static struct option long_options[] = {
@@ -122,127 +132,155 @@ static bool parse_args(int argc, char** argv, Args* args) {
 		{"includes", required_argument, 0, 'I'},
 		{"only-link", no_argument, 0, 1007},
 		{"err-info", required_argument, 0, 1008},
+		{"link", required_argument, 0, 'l'},
         {0, 0, 0, 0}
     };
 
     int opt;
     int option_index = 0;
 
-    while ((opt = getopt_long(argc, argv, "o:vhda:b:t:e:f:I:", long_options, &option_index)) != -1) {
+    while ((opt = getopt_long(argc, argv, "o:vhda:b:t:e:f:I:l:", long_options, &option_index)) != -1) {
         switch (opt) {
-            case 'o':
-                args->output_file = optarg;
-                break;
-            case 'v':
-                args->verbose = true;
-                break;
-            case 'h':
+            case 'o': args->output_file = optarg; break;
+            case 'v': args->verbose = true; break;
+
+            case 'h': {
                 print_usage(argv[0]);
-				if (args->inc_dirs_count < 1) {free(args->inc_dirs); args->inc_dirs = NULL; args->inc_dirs_count = 0;}
-                exit(PAC_Success);
-            case 'd':
-                args->debug_symbols = true;
-                break;
-            case 'a':
+
+				cleanup_n_exit_normalret = false;
+				cleanup_n_exit_retcode = PAC_Success;
+				goto cleanup_n_exit;
+			}
+
+            case 'd': args->debug_symbols = true; break;
+			
+            case 'a': {
                 args->arch = archs_to_archenum(optarg);
                 if (args->arch == UNKNOWN_ARCH) {
-					if (args->inc_dirs_count < 1) {free(args->inc_dirs); args->inc_dirs = NULL; args->inc_dirs_count = 0;}
-                    fprintf(stderr, COLOR_RED "Error: Unknown Architecture [%s]\n" COLOR_RESET, optarg);
-                    return false;
+					fprintf(stderr, COLOR_RED "Error: Unknown Architecture [%s]\n" COLOR_RESET, optarg);
+                    goto error;
                 }
                 break;
-            case 'b':
-                args->bits = atoi(optarg);
+			}
+            case 'b': {
+                args->bits = (size_t)strtoul(optarg, NULL, 0);
                 if (args->bits != 16 && args->bits != 32 && args->bits != 64) {
-					if (args->inc_dirs_count < 1) {free(args->inc_dirs); args->inc_dirs = NULL; args->inc_dirs_count = 0;}
-                    fprintf(stderr, COLOR_RED "Error: Bits must be 16/32/64\n" COLOR_RESET);
-                    return false;
+					fprintf(stderr, COLOR_RED "Error: Bits must be 16/32/64\n" COLOR_RESET);
+                    goto error;
                 }
                 break;
-            case 1000: 
-                args->lexout = true; 
-                break;
-            case 1001:
-                args->parseout = true;
-                break;
-            case 1002:
-                args->asmout = true;
-                break;
-            case 't':
+			}
+
+            case 1000:  args->lexout = true;  break;
+            case 1001: args->parseout = true; break;
+            case 1002: args->asmout = true; break;
+            
+			case 't': {
 				if (optarg) {
-                	if (optarg[0] == '0' && (optarg[1] == 'x' || optarg[1] == 'X'))
-						args->base = (size_t)strtoul(optarg, NULL, 16);
-					else if (optarg[0] == '\\')
-						args->base = (size_t)strtoul(optarg, NULL, 8);
-					else if (optarg[0] == '0' && optarg[1] == 'b')
-						args->base = (size_t)strtoul(optarg, NULL, 2);
+                	if (optarg[0] == '0' && optarg[1] == 'o')
+						args->linker_args.base_vaddr = (size_t)strtoul((const char*)((uint8_t*)optarg+2), NULL, 8);
 					else
-						args->base = (size_t)strtoul(optarg, NULL, 10);
+						args->linker_args.base_vaddr = (size_t)strtoul(optarg, NULL, 0);
 				}
                 break;
-            case 1003:
-                args->savetemps = true;
-                break;
-            case 'e':
-                args->entry_label = optarg;
-                break;
-            case 1004:
-				if (args->inc_dirs_count < 1) {free(args->inc_dirs); args->inc_dirs = NULL; args->inc_dirs_count = 0;}
-                printf(COLOR_GREEN __PAC_FULL_INFO__ COLOR_RESET);
-                exit(PAC_Success);
-            case 'f':
-                args->linkformat = str_to_linker_format(optarg);
-                if (args->linkformat == (LinkerFormat)-1) {
-					if (args->inc_dirs_count < 1) {free(args->inc_dirs); args->inc_dirs = NULL; args->inc_dirs_count = 0;}
-                    fprintf(stderr, COLOR_RED "Error: Unknown Output format: %s\n" COLOR_CYAN "Tip: Supported Output formats are: elf64/elf32/win64/win32\n" COLOR_RESET, optarg);
-                    exit(PAC_Error_UnsupportedObjectFormat);
+			}
+
+            case 1003: args->savetemps = true; break;
+            case 'e': args->entry_label = optarg; break;
+
+            case 1004: {
+				printf(COLOR_GREEN __PAC_FULL_INFO__ COLOR_RESET);
+
+				cleanup_n_exit_normalret = false;
+                cleanup_n_exit_retcode = PAC_Success;
+				goto cleanup_n_exit;
+			}
+            case 'f': {
+                args->linker_args.out_format = str_to_linker_format(optarg);
+                if (args->linker_args.out_format == (LinkerFormat)-1) {
+					fprintf(stderr, COLOR_RED "Error: Unknown Output format: %s\n" COLOR_CYAN "Tip: Supported Output formats are: elf64/elf32/win64/win32\n" COLOR_RESET, optarg);
+                    goto error;
                 }
                 break;
-            case 1005:
-                args->only_asm = true;
-                break;
-            case 1006:
-                args->unlocked = true;
-                break;
-			case 'I':
-				if (args->inc_dirs_count + 1 >= inc_dir_cap) {
-					char** np = realloc(args->inc_dirs, sizeof(char*) * (inc_dir_cap + 4));
+			}
+
+            case 1005: args->only_asm = true; break;
+            case 1006: args->unlocked = true; break;
+
+			case 'I': {
+				if (args->inc_dirs_count + 1 >= inc_dir_cap || !args->inc_dirs) {
+					char** np = args->inc_dirs ? realloc(args->inc_dirs, sizeof(char*) * (inc_dir_cap + 4)) : (char**)calloc(4, sizeof(char**));
 					if (!np) {
-						fprintf(stderr, COLOR_YELLOW "Warning: Failed to reallocate include dirs, %d entries will be used\n" COLOR_RESET, args->inc_dirs_count);
+						fprintf(stderr, COLOR_RED "Error: Failed to (re)allocate include dirs\n" COLOR_RESET);
+						goto error;
 					} else {
+						inc_dir_cap = args->inc_dirs ? inc_dir_cap + 4 : 4;
 						args->inc_dirs = np;
-						inc_dir_cap += 4;
 					}
 				}
 				if (args->inc_dirs_count + 1 < inc_dir_cap) {
 					args->inc_dirs[args->inc_dirs_count++] = optarg;
 				}
 				break;
-			case 1007:
-                args->only_link = true;
-                break;
-			case 1008:
+			}
+
+			case 1007: args->only_link = true; break;
+
+			case 1008: {
 				enum PAC_Errors code = (enum PAC_Errors)strtoul(optarg, NULL, 10);
 				printf("Status Code '%s' Information =>\n\t%s\n", optarg, PAC_ErrorString(code));
+				
+				cleanup_n_exit_normalret = false;
+				cleanup_n_exit_retcode = PAC_Success;
+				goto cleanup_n_exit;
+			}
+			case 'l': {
+				if (args->linker_args.libs_to_link_count + 1 >= libs_to_link_cap || !args->linker_args.libs_to_link) {
+					char** np = args->linker_args.libs_to_link ? realloc(args->linker_args.libs_to_link, sizeof(char*) * (libs_to_link_cap + 4)) : (char**)calloc(4, sizeof(char**));
+					if (!np) {
+						fprintf(stderr, COLOR_RED "Error: Failed to (re)allocate 'to-link library' list!\n" COLOR_RESET);
+						goto error;
+					} else {
+						libs_to_link_cap = args->inc_dirs ? inc_dir_cap + 4 : 4;
+						args->linker_args.libs_to_link = np;
+					}
+				}
+				if (args->linker_args.libs_to_link_count + 1 < libs_to_link_cap) {
+					args->linker_args.libs_to_link[args->linker_args.libs_to_link_count++] = optarg;
+				}
 				break;
-            case '?': // unknown option
-            default:
-				free(args->inc_dirs);
-				args->inc_dirs = NULL; 
-				args->inc_dirs_count = 0;
+			}
 
-                print_usage(argv[0]);
-                return false;
+            case '?': // unknown option
+            default: {
+				print_usage(argv[0]);
+
+				error: {
+					cleanup_n_exit_normalret = true;
+					cleanup_n_exit_retcode = PAC_Error_ArgumentInvalidUsage;
+					goto cleanup_n_exit;
+				}
+			}
         }
     }
 
-	if (args->inc_dirs_count < 1) {free(args->inc_dirs); args->inc_dirs_count = 0; args->inc_dirs = NULL; }
+	if (args->inc_dirs_count < 1 && args->inc_dirs) {
+		free(args->inc_dirs);
+		args->inc_dirs = NULL;
+	}
+	if (args->linker_args.libs_to_link_count < 1 && args->linker_args.libs_to_link) {
+		free(args->linker_args.libs_to_link);
+		args->linker_args.libs_to_link = NULL;
+	}
 
     // Remaining arguments are input files
     args->input_count = argc - optind;
     if (args->input_count <= 0) {
         fprintf(stderr, COLOR_RED "Error: At least one input file is required\n" COLOR_RESET);
-        return false;
+
+		cleanup_n_exit_normalret = true;
+		cleanup_n_exit_retcode = PAC_Error_ArgumentInvalidUsage;
+        goto cleanup_n_exit;
     }
 
     args->input_files = &argv[optind]; // point to remaining args
@@ -250,10 +288,32 @@ static bool parse_args(int argc, char** argv, Args* args) {
     // Validate output file
     if (!args->output_file && !args->lexout && !args->parseout && !args->asmout) {
         fprintf(stderr, COLOR_RED "Error: Output file is required, unless --lexout/--parseout/--asmout\n" COLOR_RESET);
-        return false;
+        
+		cleanup_n_exit_normalret = true;
+		cleanup_n_exit_retcode = PAC_Error_ArgumentInvalidUsage;
+        goto cleanup_n_exit;
     }
 
     return true;
+
+	cleanup_n_exit: {
+		if (args->inc_dirs) {
+			free(args->inc_dirs);
+			args->inc_dirs = NULL; 
+		}
+		args->inc_dirs_count = 0;
+
+		if (args->linker_args.libs_to_link) {
+			free(args->linker_args.libs_to_link);
+			args->linker_args.libs_to_link = NULL;
+		}
+		args->linker_args.libs_to_link_count = 0;
+
+		if (cleanup_n_exit_normalret) {
+			if (cleanup_n_exit_retcode == PAC_Success) return true;
+			else return false;
+		} else exit(cleanup_n_exit_retcode);
+	}
 }
 
 static char* read_file(const char* path, size_t* len) {
@@ -359,7 +419,7 @@ static void perform_asmout(char** file_l, Args* args, int idx, int count) {
     SectionTable sectable;
     SymbolTable symtable;
 
-    sectable.base = args->base;
+    sectable.base = args->linker_args.base_vaddr;
 
     init_assembler(&asmctx, &lx, &parser, args->bits, args->arch, root, &symtable, &sectable, args->entry_label);
     symtab_init(&symtable);
@@ -386,7 +446,7 @@ static void perform_asmout(char** file_l, Args* args, int idx, int count) {
 static void on_exit(void) {
 	if (encoded_files) {
 		if (args.input_count > 1) {
-			for (int i = 0; i < args.input_count; i++) {
+			for (size_t i = 0; i < args.input_count; i++) {
 				char* outfile = encoded_files[i];
 				if (!outfile) continue;
 				
@@ -427,7 +487,7 @@ int main(int argc, char** argv) {
 		char arch[256];
 		archenum_to_archs(args.arch, arch);
 		printf("\tTarget Architecture: %s\n", arch);
-		printf("\tTarget Bits: %u\n", args.bits);
+		printf("\tTarget Bits: %zu\n", args.bits);
 		printf("\tTarget File: %s\n", args.output_file);
 		const char* tmode = args.only_asm ? (args.only_link ? "Link Only" : "Assemble Only") : "Assemble + Link";
 		if (args.parseout || args.lexout) {
@@ -435,7 +495,7 @@ int main(int argc, char** argv) {
 		} else if (args.asmout) {
 			tmode = "Assemble + Show IR";
 		} else if (!args.only_asm) {
-			printf("\tTarget Format: %s\n", linker_format_to_str(args.linkformat));
+			printf("\tTarget Format: %s\n", linker_format_to_str(args.linker_args.out_format));
 		}
 		printf("\tTarget Mode: %s\n", tmode);
 
@@ -462,14 +522,14 @@ int main(int argc, char** argv) {
     }
 
 	if (args.only_link) {
-		if (!pac_link(args.entry_label, args.output_file, args.input_files, (size_t)args.input_count, args.linkformat, args.base))
+		if (!pac_link(args.entry_label, args.output_file, args.input_files, (size_t)args.input_count, args.linker_args))
 			return PAC_Error_Unknown;
 		return PAC_Success;
 	}
 
     encoded_files = calloc(args.input_count, 128);
     
-    for (int i = 0; i < args.input_count; i++){    
+    for (size_t i = 0; i < args.input_count; i++){    
         size_t len = 0;
         char* src = read_file(args.input_files[i], &len);
 		if (!src) exit(PAC_Error_FileReadFailed);
@@ -501,7 +561,7 @@ int main(int argc, char** argv) {
         free_ast(root);
 
         char outfile[128];
-        snprintf(outfile, sizeof(outfile), "asave.%d.paco", i);
+        snprintf(outfile, sizeof(outfile), "asave.%zu.paco", i);
         encoded_files[i] = (char*)malloc(128);
         strcpy(encoded_files[i], outfile);
 
@@ -529,12 +589,12 @@ int main(int argc, char** argv) {
 
 	bool linking_success = true;
     if (!args.only_asm) {
-		linking_success = pac_link(args.entry_label, args.output_file, encoded_files, args.input_count, args.linkformat, args.base);
+		linking_success = pac_link(args.entry_label, args.output_file, encoded_files, args.input_count, args.linker_args);
 	}
 
     if (encoded_files) {
 		if (args.input_count > 1) {
-			for (int i = 0; i < args.input_count; i++) {
+			for (size_t i = 0; i < args.input_count; i++) {
 				char* outfile = encoded_files[i];
 				if (!outfile) continue;
 				
