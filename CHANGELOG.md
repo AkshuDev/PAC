@@ -70,4 +70,20 @@
 - More supported x86/x64/x86 16-bit instructions
 
 ### Known Flaws
+- `--err-info` flag did not exit after completion
+- Inconsitent octal support among operations
+- Legacy decimal only support for `--bits`/`-b`
+- Decimal only support for `--err-info`
+
+## Version 1.2.0
+### Upgrades
+- Made `--err-info` flag exit after completion
+- Added support for other number notations apart from decimal for `--err-info` flag
+- Added new support for other number notations apart from decimal for `--bits`/`-b` flag
+- Fixed inconsistent octal support among operations. (using `0o<octal>` notation alongside `0<octal>` notation)
+
+### Additions
+- Made it so that already in-built number system notation bases can be resolved by `libc` itself instead of manually resolving base
+
+### Known Flaws
 - None

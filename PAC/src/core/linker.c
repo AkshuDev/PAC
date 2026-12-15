@@ -20,6 +20,11 @@
 #define PAGE_SIZE 0x1000
 
 typedef struct {
+	Elf64_Word nbucket;
+	Elf64_Word nchain;
+} Elf64_SysV_HashHdr;
+
+typedef struct {
     char* name;
     Elf64_Shdr sh;
     uint8_t* data;
@@ -457,7 +462,6 @@ static bool verify_raw_ofile(const char* name, char* data, size_t size, bool pri
 	return true;
 }
 
-__attribute__((unused))
 static bool verify_shared_library_elf64(const char* name, char* data, size_t size, bool print_error) {
 	if (!data) return false;
 	if (size < sizeof(Elf64_Ehdr)) return false;
@@ -601,8 +605,9 @@ static bool verify_shared_library_elf64(const char* name, char* data, size_t siz
 		return false;
 	}
 
+	Elf64_Phdr phdr_dynamic_load = {0};
 	bool phdr_dynamic_in_load = false;
-    for (size_t i = 0; i < ehdr->e_phnum; i++) {
+    for (Elf64_Half i = 0; i < ehdr->e_phnum; i++) {
         Elf64_Phdr p;
         memcpy(&p, (data+ehdr->e_phoff) + (i*sizeof(Elf64_Phdr)), sizeof(p));
         if (p.p_type != PT_LOAD) continue;
@@ -621,12 +626,156 @@ static bool verify_shared_library_elf64(const char* name, char* data, size_t siz
         bool mapping_match = (phdr_dynamic.p_offset - p.p_offset) == (phdr_dynamic.p_vaddr - p.p_vaddr);
         if (data_contained_in_load && memory_contained_in_load && mapping_match) {
             phdr_dynamic_in_load = true;
+			phdr_dynamic_load = p;
             break;
         }
     }
 
 	if (!phdr_dynamic_in_load) {
 		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains PT_DYNAMIC outside of its respective PT_LOAD header\n" COLOR_RESET, name);
+		return false;
+	}
+
+	size_t dyn_strsz = 0;
+	size_t dyn_symsz = 0;
+
+	bool found_dyn_syment = false;
+	bool found_dyn_hash = false;
+	bool found_dyn_symtab = false;
+	bool found_dyn_strtab = false;
+
+	for (Elf64_Xword i = 0; i < phdr_dynamic.p_filesz/sizeof(Elf64_Dyn); i++) {
+		Elf64_Dyn d;
+		memcpy(&d, (uint8_t*)data + phdr_dynamic.p_offset + (i*sizeof(Elf64_Dyn)), sizeof(d));
+
+		switch (d.d_tag) {
+			case DT_SYMENT: {
+				if (d.d_un.d_val != sizeof(Elf64_Sym)) {
+					if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid DT_SYMENT Dynamic Entry! (entry index: %u)\n" COLOR_RESET, name, i);
+					return false;
+				}
+				found_dyn_syment = true;
+				break;
+			}
+
+			case DT_STRSZ: {
+				if (d.d_un.d_val < 1) {
+					if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid DT_STRSZ Dynamic Entry! (entry index: %u)\n" COLOR_RESET, name, i);
+					return false;
+				}
+				dyn_strsz = (size_t)d.d_un.d_val;
+				break;
+			}
+
+			case DT_HASH: {
+				if (d.d_un.d_ptr < phdr_dynamic_load.p_vaddr) {
+					if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid DT_HASH Dynamic Entry! (entry index: %u)\n" COLOR_RESET, name, i);
+					return false;
+				}
+				if (d.d_un.d_ptr - phdr_dynamic_load.p_vaddr > phdr_dynamic_load.p_filesz) {
+					if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains out-of-bounds DT_HASH Dynamic Entry! (entry index: %u)\n" COLOR_RESET, name, i);
+					return false;
+				}
+				if (sizeof(Elf64_SysV_HashHdr) + (d.d_un.d_ptr - phdr_dynamic_load.p_vaddr) > phdr_dynamic_load.p_filesz) {
+					if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains out-of-bounds DT_HASH Dynamic Entry! (entry index: %u)\n" COLOR_RESET, name, i);
+					return false;
+				}
+
+				uint64_t hoff = (phdr_dynamic_load.p_offset + (d.d_un.d_ptr - phdr_dynamic_load.p_vaddr));
+				Elf64_SysV_HashHdr hhdr;
+				memcpy(&hhdr, (uint8_t*)data + hoff, sizeof(hhdr));
+
+				if (((uint64_t)hhdr.nbucket + hhdr.nchain) > (SIZE_MAX - sizeof(hhdr)) / sizeof(Elf64_Word)) {
+					if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid DT_HASH Dynamic Entry! (entry index: %u)\n" COLOR_RESET, name, i);
+					return false;
+				}
+				if ((sizeof(Elf64_SysV_HashHdr)+(sizeof(Elf64_Word)*((uint64_t)hhdr.nbucket+hhdr.nchain))) + (d.d_un.d_ptr - phdr_dynamic_load.p_vaddr) > phdr_dynamic_load.p_filesz) {
+					if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains out-of-bounds DT_HASH Dynamic Entry! (entry index: %u)\n" COLOR_RESET, name, i);
+					return false;
+				}
+
+				Elf64_Word* buckets = (Elf64_Word*)((uint8_t*)data + hoff + sizeof(hhdr));
+				Elf64_Word* chains = (Elf64_Word*)((uint8_t*)data + hoff + sizeof(hhdr) + (sizeof(Elf64_Word)*hhdr.nbucket));
+
+				for (uint32_t i = 0; i < hhdr.nbucket; i++) {
+					uint32_t steps = 0;
+					uint32_t sym = buckets[i];
+
+					if (sym >= hhdr.nchain && sym != 0) {
+						if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid DT_HASH Dynamic Entry! (entry index: %u)\n" COLOR_RESET, name, i);
+						return false;
+					}
+
+					while (sym != STN_UNDEF) {
+						if (sym >= hhdr.nchain) {
+							if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid DT_HASH Dynamic Entry! (entry index: %u)\n" COLOR_RESET, name, i);
+							return false;
+						}
+						if (++steps > hhdr.nchain) {
+							if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid DT_HASH Dynamic Entry! (entry index: %u)\n" COLOR_RESET, name, i);
+							return false;
+						}
+
+						sym = chains[sym];
+					}
+				}
+
+				for (uint32_t i = 0; i < hhdr.nchain; i++) {
+					if (chains[i] >= hhdr.nchain && chains[i] != 0) {
+						if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid DT_HASH Dynamic Entry! (entry index: %u)\n" COLOR_RESET, name, i);
+						return false;
+					}
+				}
+
+				found_dyn_hash = true;
+				dyn_symsz = sizeof(Elf64_Sym)*hhdr.nchain;
+				break;
+			}
+		
+			default: break;
+		}
+	}
+	if (!found_dyn_syment || !found_dyn_hash || dyn_strsz < 1 || dyn_symsz < 1) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' either doesn't contain required Dynamic Entries or doesn't contain any symbols!\n" COLOR_RESET, name);
+		return false;
+	}
+
+	for (Elf64_Xword i = 0; i < phdr_dynamic.p_filesz/sizeof(Elf64_Dyn); i++) {
+		Elf64_Dyn d;
+		memcpy(&d, (uint8_t*)data + phdr_dynamic.p_offset + (i*sizeof(Elf64_Dyn)), sizeof(d));
+
+		switch (d.d_tag) {
+			case DT_SYMTAB: {
+				if (d.d_un.d_ptr < phdr_dynamic_load.p_vaddr) {
+					if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid DT_SYMTAB Dynamic Entry! (entry index: %u)\n" COLOR_RESET, name, i);
+					return false;
+				}
+				if (dyn_symsz + (d.d_un.d_ptr - phdr_dynamic_load.p_vaddr) > phdr_dynamic_load.p_filesz) {
+					if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains out-of-bounds DT_SYMTAB Dynamic Entry! (entry index: %u)\n" COLOR_RESET, name, i);
+					return false;
+				}
+				found_dyn_symtab = true;
+				break;
+			}
+
+			case DT_STRTAB: {
+				if (d.d_un.d_ptr < phdr_dynamic_load.p_vaddr) {
+					if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid DT_STRTAB Dynamic Entry! (entry index: %u)\n" COLOR_RESET, name, i);
+					return false;
+				}
+				if (dyn_strsz + (d.d_un.d_ptr - phdr_dynamic_load.p_vaddr) > phdr_dynamic_load.p_filesz) {
+					if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains out-of-bounds DT_STRTAB Dynamic Entry! (entry index: %u)\n" COLOR_RESET, name, i);
+					return false;
+				}
+				found_dyn_strtab = true;
+				break;
+			}
+
+			default: break;
+		}
+	}
+	if (!found_dyn_symtab || !found_dyn_strtab) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' doesn't contain required Dynamic Entries!\n" COLOR_RESET, name);
 		return false;
 	}
 
@@ -778,7 +927,7 @@ static bool verify_shared_library_elf32(const char* name, char* data, size_t siz
 	}
 
 	bool phdr_dynamic_in_load = false;
-    for (size_t i = 0; i < ehdr->e_phnum; i++) {
+    for (Elf32_Half i = 0; i < ehdr->e_phnum; i++) {
         Elf32_Phdr p;
         memcpy(&p, (data+ehdr->e_phoff) + (i*sizeof(Elf32_Phdr)), sizeof(p));
         if (p.p_type != PT_LOAD) continue;
@@ -809,6 +958,99 @@ static bool verify_shared_library_elf32(const char* name, char* data, size_t siz
 	return true;
 }
 
+__attribute__((unused))
+static bool create_slibs_elf64(char** libs, size_t lib_count, SharedLibrary** sharedlibs, size_t* sharedlibs_count) {
+	if (!libs || lib_count < 1 || !sharedlibs || !sharedlibs_count) return false;
+
+	for (size_t i = 0; i < lib_count; i++) {
+		size_t flen = 0;
+        char* fdata = linker_read_file(libs[i], &flen);
+        if (!fdata) {
+            perror(COLOR_RED "Linker Error: Unknown IO Error!\n" COLOR_RESET);
+			goto cleanup_n_fail;
+        }
+
+		if (!verify_shared_library_elf64((const char*)libs[i], fdata, flen, true)) {
+			free(fdata);
+			goto cleanup_n_fail;
+		}
+
+		Elf64_Ehdr* eh = (Elf64_Ehdr*)(fdata);
+
+		*sharedlibs = realloc(*sharedlibs, (*sharedlibs_count + 1) * sizeof(SharedLibrary));
+        if (!*sharedlibs) {
+			free(fdata);
+            perror(COLOR_RED "Linker Error: Memory Allocation Failed!\n" COLOR_RESET);
+			goto cleanup_n_fail;
+        }
+        (*sharedlibs_count)++;
+        SharedLibrary* slib = &(*sharedlibs)[*sharedlibs_count - 1];
+        
+        memset(slib, 0, sizeof(SharedLibrary));
+		slib->name = libs[i];
+        slib->data = fdata;
+		slib->data_len = flen;
+
+		Elf64_Phdr phdyn = {0};
+		uint8_t* dyn = NULL;
+		size_t dyncount = 0;
+
+		for (size_t i = 0; i < eh->e_phnum; i++) {
+			Elf64_Phdr p;
+			memcpy(&p, ((uint8_t*)fdata + eh->e_phoff) + (i * sizeof(Elf64_Phdr)), sizeof(p));
+			if (p.p_type != PT_DYNAMIC) continue;
+
+			dyn = (uint8_t*)fdata + p.p_offset;
+			dyncount = p.p_filesz / sizeof(Elf64_Dyn);
+			phdyn = p;
+			break;
+		}
+
+		Elf64_Phdr pdyn_load = {0};
+		for (size_t i = 0; i < eh->e_phnum; i++) {
+			Elf64_Phdr p;
+			memcpy(&p, ((uint8_t*)fdata + eh->e_phoff) + (i * sizeof(Elf64_Phdr)), sizeof(p));
+			if (p.p_type != PT_LOAD) continue;
+
+			bool data_contained_in_load = (
+				(phdyn.p_offset >= p.p_offset) &&
+				(phdyn.p_filesz <= p.p_filesz) &&
+				(phdyn.p_offset - p.p_offset <= p.p_filesz - phdyn.p_filesz)
+			);
+			bool memory_contained_in_load = (
+				(phdyn.p_vaddr >= p.p_vaddr) &&
+				(phdyn.p_memsz <= p.p_memsz) &&
+				(phdyn.p_vaddr - p.p_vaddr <= p.p_memsz - phdyn.p_memsz)
+			);
+
+			bool mapping_match = (phdyn.p_offset - p.p_offset) == (phdyn.p_vaddr - p.p_vaddr);
+			if (data_contained_in_load && memory_contained_in_load && mapping_match) {
+				pdyn_load = p;
+				break;
+			}
+		}
+
+		uint8_t* dynsym = NULL;
+		for (size_t i = 0; i < dyncount; i++) {
+			Elf64_Dyn d;
+			memcpy(&d, dyn + (i*sizeof(Elf64_Dyn)), sizeof(d));
+
+			switch (d.d_tag) {
+				case DT_STRTAB: slib->dynstr = pdyn_load.p_offset + (d.d_un.d_ptr - pdyn_load.p_vaddr); break;
+				case DT_SYMTAB: dynsym = pdyn_load.p_offset + (d.d_un.d_ptr - pdyn_load.p_vaddr); break;
+				default: break;
+			}
+		}
+
+
+	}
+
+	return true;
+	cleanup_n_fail: {
+		return false;
+	}
+}
+
 static bool create_ofiles(char** input_files, size_t input_file_count, ObjectFile** objfiles, size_t* objfile_count, size_t* machine, size_t* class, SectionOrder* order) {
 	if (!input_files || input_file_count < 1 || !objfiles || !objfile_count || !order) return false;
 
@@ -818,15 +1060,12 @@ static bool create_ofiles(char** input_files, size_t input_file_count, ObjectFil
         char* fdata = linker_read_file(input_files[i], &flen);
         if (!fdata) {
             perror(COLOR_RED "Linker Error: Unknown IO Error!\n" COLOR_RESET);
-
 			goto cleanup_n_fail;
-            return false;
         }
 
 		if (!verify_raw_ofile((const char*)input_files[i], fdata, flen, true)) {
 			free(fdata);
 			goto cleanup_n_fail;
-			return false;
 		}
 
         // Read and fill ObjectFile structure
@@ -842,9 +1081,7 @@ static bool create_ofiles(char** input_files, size_t input_file_count, ObjectFil
         if (!*objfiles) {
 			free(fdata);
             perror(COLOR_RED "Linker Error: Memory Allocation Failed!\n" COLOR_RESET);
-
 			goto cleanup_n_fail;
-            return false;
         }
         (*objfile_count)++;
         ObjectFile* ofile = &(*objfiles)[*objfile_count - 1];
@@ -859,9 +1096,7 @@ static bool create_ofiles(char** input_files, size_t input_file_count, ObjectFil
 		if (!ofile->sections && ofile->section_count > 0) {
 			free(fdata);
 			perror(COLOR_RED "Linker Error: Memory Allocation Failed!\n" COLOR_RESET);
-
 			goto cleanup_n_fail;
-			return false;
 		}
 
         Elf64_Shdr* shstrtab_sec = (Elf64_Shdr*)(fdata + eh->e_shoff + (eh->e_shstrndx * sizeof(Elf64_Shdr)));
@@ -883,9 +1118,7 @@ static bool create_ofiles(char** input_files, size_t input_file_count, ObjectFil
 				if (!nptr_order_names) {
 					free(fdata);
 					perror(COLOR_RED "Linker Error: Memory Allocation Failed!\n" COLOR_RESET);
-
 					goto cleanup_n_fail;
-					return false;
 				}
 
 				order->names = nptr_order_names;
@@ -901,9 +1134,7 @@ static bool create_ofiles(char** input_files, size_t input_file_count, ObjectFil
 					if (!nptr_order_names) {
 						free(fdata);
 						perror(COLOR_RED "Linker Error: Memory Allocation Failed!\n" COLOR_RESET);
-
 						goto cleanup_n_fail;
-						return false;
 					}
 
 					order->names = nptr_order_names;
@@ -924,9 +1155,7 @@ static bool create_ofiles(char** input_files, size_t input_file_count, ObjectFil
 				if (!ofile->symbols) {
 					free(fdata);
 					perror(COLOR_RED "Linker Error: Memory Allocation Failed!\n" COLOR_RESET);
-
 					goto cleanup_n_fail;
-					return false;
 				}
 
 				for (size_t sidx = 0; sidx < ofile->symbol_count; sidx++) {
