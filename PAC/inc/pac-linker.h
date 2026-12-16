@@ -20,5 +20,6 @@ typedef struct {
 } LinkerArgs;
 
 const char* linker_format_to_str(LinkerFormat outformat);
-LinkerFormat str_to_linker_format(char* s);
+LinkerFormat str_to_linker_format(const char* s);
+
 bool pac_link(char* entry, char* outfile, char** input_files, size_t input_file_count, LinkerArgs args);
