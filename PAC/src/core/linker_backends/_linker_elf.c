@@ -19,9 +19,28 @@ typedef struct {
 	Elf64_Word nchain;
 } Elf64_SysV_HashHdr;
 
+typedef struct {
+    Elf64_Word nbucket;
+    Elf64_Word symoffset;
+    Elf64_Word bloom_size;
+    Elf64_Word bloom_shift;
+} Elf64_GNU_HashHdr;
+
+typedef struct {
+	Elf32_Word nbucket;
+	Elf32_Word nchain;
+} Elf32_SysV_HashHdr;
+
+typedef struct {
+    Elf32_Word nbucket;
+    Elf32_Word symoffset;
+    Elf32_Word bloom_size;
+    Elf32_Word bloom_shift;
+} Elf32_GNU_HashHdr;
+
 //? It will auto resolve PHDRS if not supplied via argument (phnum must be supplied however). Alongside that it also assumes the validation is done to some extent
 static bool vaddr_to_offset_elf64(const char* data, size_t size, Elf64_Phdr* phdrs, size_t phnum, uint64_t vaddr, uint64_t length, uint64_t* offset, Elf64_Phdr* out_load_phdr) {
-	if (!data || size < sizeof(Elf64_Ehdr) || !phdrs || phnum < 1 || !offset) return false;
+	if (!data || size < sizeof(Elf64_Ehdr) || phnum < 1 || !offset) return false;
 
 	Elf64_Ehdr e;
 	memcpy(&e, data, sizeof(e));
@@ -33,6 +52,44 @@ static bool vaddr_to_offset_elf64(const char* data, size_t size, Elf64_Phdr* phd
 		if (phdrs) p = &phdrs[i];
 		else {
 			memcpy(&p_raw, (uint8_t*)data + e.e_phoff + (i*sizeof(Elf64_Phdr)), sizeof(p_raw));
+			p = &p_raw;
+		}
+
+        if (p->p_type != PT_LOAD) continue;
+        if (vaddr < p->p_vaddr) continue;
+
+        uint64_t delta = vaddr - p->p_vaddr;
+        if (delta > p->p_filesz) continue;
+        if (length > p->p_filesz - delta) continue;
+        if (p->p_offset > size) continue;
+        if (delta > size - p->p_offset) continue;
+
+        uint64_t result = p->p_offset + delta;
+        if (length > size - result) continue;
+
+        *offset = result;
+		if (out_load_phdr) *out_load_phdr = *p;
+
+        return true;
+    }
+
+    return false;
+}
+
+//? It will auto resolve PHDRS if not supplied via argument (phnum must be supplied however). Alongside that it also assumes the validation is done to some extent
+static bool vaddr_to_offset_elf32(const char* data, size_t size, Elf32_Phdr* phdrs, size_t phnum, uint64_t vaddr, uint64_t length, uint64_t* offset, Elf32_Phdr* out_load_phdr) {
+	if (!data || size < sizeof(Elf32_Ehdr) || phnum < 1 || !offset) return false;
+
+	Elf32_Ehdr e;
+	memcpy(&e, data, sizeof(e));
+
+    for (size_t i = 0; i < phnum; i++) {
+		Elf32_Phdr p_raw;
+		Elf32_Phdr* p = NULL;
+        
+		if (phdrs) p = &phdrs[i];
+		else {
+			memcpy(&p_raw, (uint8_t*)data + e.e_phoff + (i*sizeof(Elf32_Phdr)), sizeof(p_raw));
 			p = &p_raw;
 		}
 
@@ -230,7 +287,8 @@ static bool verify_shared_library_elf64(const char* name, const char* data, size
 	}
 
 	size_t dyn_strsz = 0;
-	size_t dyn_symsz = 0;
+	char* dyn_strtab = NULL;
+	size_t dyn_symcount = 0;
 
 	bool found_dyn_syment = false;
 	bool found_dyn_hash = false;
@@ -265,9 +323,9 @@ static bool verify_shared_library_elf64(const char* name, const char* data, size
 
 			case DT_HASH: {
 				Elf64_Phdr hash_load_phdr = {0};
-				uint64_t hoff = 0;
-				if (!vaddr_to_offset_elf64(data, size, NULL, ehdr->e_phnum, d.d_un.d_ptr, sizeof(Elf64_SysV_HashHdr), &hoff, &hash_load_phdr) || hoff < 1) {
-					invalid_entry: {
+				uint64_t hoff = UINT64_MAX;
+				if (!vaddr_to_offset_elf64(data, size, NULL, ehdr->e_phnum, d.d_un.d_ptr, sizeof(Elf64_SysV_HashHdr), &hoff, &hash_load_phdr) || hoff > size) {
+					invalid_hash_entry: {
 						if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid DT_HASH Dynamic Entry! (entry index: %lu)\n" COLOR_RESET, name, i);
 						return false;
 					}
@@ -276,37 +334,90 @@ static bool verify_shared_library_elf64(const char* name, const char* data, size
 				Elf64_SysV_HashHdr hhdr;
 				memcpy(&hhdr, (uint8_t*)data + hoff, sizeof(hhdr));
 
-				if (hhdr.nbucket < 1 || hhdr.nchain < 1) goto invalid_entry;
-				if (((uint64_t)hhdr.nbucket + hhdr.nchain) > (SIZE_MAX - sizeof(hhdr)) / sizeof(Elf64_Word)) goto invalid_entry;
+				if (hhdr.nbucket < 1 || hhdr.nchain < 1) goto invalid_hash_entry;
+				if (((uint64_t)hhdr.nbucket + hhdr.nchain) > (SIZE_MAX - sizeof(hhdr)) / sizeof(Elf64_Word)) goto invalid_hash_entry;
 				
 				int64_t delta = d.d_un.d_ptr - hash_load_phdr.p_vaddr;
-				if (delta > (int64_t)hash_load_phdr.p_filesz) goto invalid_entry;
+				if (delta > (int64_t)hash_load_phdr.p_filesz) goto invalid_hash_entry;
 				uint64_t remaining = hash_load_phdr.p_filesz - delta;
-				if (remaining < sizeof(Elf64_SysV_HashHdr) + (sizeof(Elf64_Word)*((uint64_t)hhdr.nbucket+hhdr.nchain))) goto invalid_entry;
+				if (remaining < sizeof(Elf64_SysV_HashHdr) + (sizeof(Elf64_Word)*((uint64_t)hhdr.nbucket+hhdr.nchain))) goto invalid_hash_entry;
 
 				Elf64_Word* buckets = (Elf64_Word*)((uint8_t*)data + hoff + sizeof(hhdr));
 				Elf64_Word* chains = (Elf64_Word*)((uint8_t*)data + hoff + sizeof(hhdr) + (sizeof(Elf64_Word)*hhdr.nbucket));
 
 				for (uint32_t i = 0; i < hhdr.nbucket; i++) {
 					uint32_t steps = 0;
-					uint32_t sym = buckets[i];
+					Elf64_Word sym = buckets[i];
 
-					if (sym >= hhdr.nchain && sym != 0) goto invalid_entry;
-
+					if (sym >= hhdr.nchain && sym != 0) goto invalid_hash_entry;
 					while (sym != STN_UNDEF) {
-						if (sym >= hhdr.nchain) goto invalid_entry;
-						if (++steps > hhdr.nchain) goto invalid_entry;
+						if (sym >= hhdr.nchain) goto invalid_hash_entry;
+						if (++steps > hhdr.nchain) goto invalid_hash_entry;
 
 						sym = chains[sym];
 					}
 				}
 
-				for (uint32_t i = 0; i < hhdr.nchain; i++) {
-					if (chains[i] >= hhdr.nchain && chains[i] != 0) goto invalid_entry;
+				found_dyn_hash = true;
+				dyn_symcount = hhdr.nchain;
+				break;
+			}
+
+			case DT_GNU_HASH: {
+				if (found_dyn_hash) break; // Some slibs may contain both, so if one is already validated use that... later code will also ensure to use only whatever comes first
+
+				Elf64_Phdr hash_load_phdr = {0};
+				uint64_t hoff = UINT64_MAX;
+				if (!vaddr_to_offset_elf64(data, size, NULL, ehdr->e_phnum, d.d_un.d_ptr, sizeof(Elf64_GNU_HashHdr), &hoff, &hash_load_phdr) || hoff > size) {
+					invalid_gnu_hash_entry: {
+						if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid DT_GNU_HASH Dynamic Entry! (entry index: %lu)\n" COLOR_RESET, name, i);
+						return false;
+					}
+				}
+
+				Elf64_GNU_HashHdr hhdr;
+				memcpy(&hhdr, (uint8_t*)data + hoff, sizeof(hhdr));
+
+				if (hhdr.nbucket < 1 || hhdr.bloom_size < 1 || hhdr.bloom_shift >= (sizeof(Elf64_Word)*8) || (hhdr.bloom_size & (hhdr.bloom_size - 1)) != 0) goto invalid_gnu_hash_entry;
+				
+				int64_t delta = d.d_un.d_ptr - hash_load_phdr.p_vaddr;
+				if (delta > (int64_t)hash_load_phdr.p_filesz) goto invalid_gnu_hash_entry;
+				uint64_t remaining = hash_load_phdr.p_filesz - delta;
+				uint64_t tsz = sizeof(Elf64_GNU_HashHdr) + ((uint64_t)hhdr.bloom_size*sizeof(Elf64_Xword)) + ((uint64_t)hhdr.nbucket*sizeof(Elf64_Word));
+				if (remaining < tsz) goto invalid_gnu_hash_entry;
+
+				uint64_t chains_offset = hoff + tsz;
+    			uint64_t chains_remaining = remaining - tsz;
+    			uint64_t chain_count = chains_remaining / sizeof(Elf64_Word);
+
+				Elf64_Word* buckets = (Elf64_Word*)((uint8_t*)data + hoff + sizeof(hhdr) + ((uint64_t)hhdr.bloom_size*sizeof(Elf64_Xword)));
+				Elf64_Word* chains = (Elf64_Word*)((uint8_t*)data + chains_offset);
+
+				uint64_t max_symbol = hhdr.symoffset;
+				for (uint32_t i = 0; i < hhdr.nbucket; i++) {
+					Elf64_Word sym = buckets[i];
+					if (sym == STN_UNDEF) continue;
+					if (sym < hhdr.symoffset) goto invalid_gnu_hash_entry;
+
+					uint64_t chain_index = (uint64_t)sym - hhdr.symoffset;
+					if (chain_index >= chain_count) goto invalid_gnu_hash_entry;
+
+					for (;;) {
+						if (chain_index >= chain_count) goto invalid_gnu_hash_entry;
+						Elf64_Word chain = chains[chain_index];
+
+						if ((uint64_t)sym > max_symbol) max_symbol = sym;
+
+						if (chain & 1) break;
+						if (sym == UINT32_MAX) goto invalid_gnu_hash_entry;
+
+						sym++;
+						chain_index++;
+					}
 				}
 
 				found_dyn_hash = true;
-				dyn_symsz = sizeof(Elf64_Sym)*hhdr.nchain;
+				dyn_symcount = max_symbol + 1;
 				break;
 			}
 		
@@ -318,8 +429,30 @@ static bool verify_shared_library_elf64(const char* name, const char* data, size
 			default: break;
 		}
 	}
-	if (!found_dyn_syment || !found_dyn_hash || !found_dyn_null || dyn_strsz < 1 || dyn_symsz < 1) {
+	if (!found_dyn_syment || !found_dyn_hash || !found_dyn_null || dyn_strsz < 1 || dyn_symcount < 1) {
 		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' either doesn't contain required Dynamic Entries or doesn't contain any symbols!\n" COLOR_RESET, name);
+		return false;
+	}
+
+	for (Elf64_Xword i = 0; i < phdr_dynamic.p_filesz/sizeof(Elf64_Dyn); i++) {
+		Elf64_Dyn d;
+		memcpy(&d, (uint8_t*)data + phdr_dynamic.p_offset + (i*sizeof(Elf64_Dyn)), sizeof(d));
+
+		if (d.d_tag != DT_STRTAB) continue;
+
+		uint64_t off = 0;
+		if (!vaddr_to_offset_elf64(data, size, NULL, ehdr->e_phnum, d.d_un.d_ptr, dyn_strsz, &off, NULL) || off < 1) {
+			if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid DT_STRTAB Dynamic Entry! (entry index: %lu)\n" COLOR_RESET, name, i);
+			return false;
+		}
+
+		dyn_strtab = (char*)((uint8_t*)data + off);
+		found_dyn_strtab = true;
+		break;
+	}
+
+	if (!found_dyn_strtab || !dyn_strtab) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' doesn't contain required String Table Dynamic Entry!\n" COLOR_RESET, name);
 		return false;
 	}
 
@@ -330,31 +463,56 @@ static bool verify_shared_library_elf64(const char* name, const char* data, size
 		switch (d.d_tag) {
 			case DT_SYMTAB: {
 				uint64_t off = 0;
-				if (!vaddr_to_offset_elf64(data, size, NULL, ehdr->e_phnum, d.d_un.d_ptr, dyn_strsz, &off, NULL) || off < 1) {
+				if (!vaddr_to_offset_elf64(data, size, NULL, ehdr->e_phnum, d.d_un.d_ptr, dyn_symcount*sizeof(Elf64_Sym), &off, NULL) || off < 1) {
 					if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid DT_SYMTAB Dynamic Entry! (entry index: %lu)\n" COLOR_RESET, name, i);
 					return false;
+				}
+
+				for (size_t sidx = 0; sidx < dyn_symcount; sidx++) {
+					Elf64_Sym s;
+					memcpy(&s, (uint8_t*)data + off + (sidx*sizeof(Elf64_Sym)), sizeof(s));
+
+					switch (s.st_shndx) {
+						case SHN_UNDEF: break;
+						case SHN_ABS: break;
+						case SHN_COMMON: break;
+						default: {
+							if (s.st_shndx < SHN_LORESERVE) break;
+							sym_error: {
+								if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid Symbol Entry! (symbol index: %lu)\n" COLOR_RESET, name, sidx);
+								return false;
+							}
+						}
+					}
+
+					switch (ELF64_ST_TYPE(s.st_info)) {
+						case STT_NOTYPE:
+						case STT_OBJECT:
+						case STT_FUNC:
+						case STT_SECTION:
+						case STT_FILE:
+						case STT_COMMON:
+						case STT_TLS:
+						case STT_GNU_IFUNC: break;
+		
+						default: goto sym_error;
+					}
+
+					if (s.st_name >= dyn_strsz) goto sym_error;
+    				size_t remaining = dyn_strsz - s.st_name;
+					if (!memchr(dyn_strtab + s.st_name, '\0', remaining)) goto sym_error;
 				}
 
 				found_dyn_symtab = true;
 				break;
 			}
 
-			case DT_STRTAB: {
-				uint64_t off = 0;
-				if (!vaddr_to_offset_elf64(data, size, NULL, ehdr->e_phnum, d.d_un.d_ptr, dyn_strsz, &off, NULL) || off < 1) {
-					if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' contains invalid DT_STRTAB Dynamic Entry! (entry index: %lu)\n" COLOR_RESET, name, i);
-					return false;
-				}
-
-				found_dyn_strtab = true;
-				break;
-			}
-
 			default: break;
 		}
 	}
-	if (!found_dyn_symtab || !found_dyn_strtab) {
-		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' doesn't contain required Dynamic Entries!\n" COLOR_RESET, name);
+
+	if (!found_dyn_symtab) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF64 Shared Library '%s' doesn't contain required Symbol Table Dynamic Entry!\n" COLOR_RESET, name);
 		return false;
 	}
 
@@ -534,12 +692,245 @@ static bool verify_shared_library_elf32(const char* name, const char* data, size
 		return false;
 	}
 
+	size_t dyn_strsz = 0;
+	char* dyn_strtab = NULL;
+	size_t dyn_symcount = 0;
+
+	bool found_dyn_syment = false;
+	bool found_dyn_hash = false;
+	bool found_dyn_symtab = false;
+	bool found_dyn_strtab = false;
+	bool found_dyn_null = false;
+
+	for (Elf32_Xword i = 0; i < phdr_dynamic.p_filesz/sizeof(Elf32_Dyn); i++) {
+		if (found_dyn_null) break;
+
+		Elf32_Dyn d;
+		memcpy(&d, (uint8_t*)data + phdr_dynamic.p_offset + (i*sizeof(Elf32_Dyn)), sizeof(d));
+
+		switch (d.d_tag) {
+			case DT_SYMENT: {
+				if (d.d_un.d_val != sizeof(Elf32_Sym)) {
+					if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' contains invalid DT_SYMENT Dynamic Entry! (entry index: %lu)\n" COLOR_RESET, name, i);
+					return false;
+				}
+				found_dyn_syment = true;
+				break;
+			}
+
+			case DT_STRSZ: {
+				if (d.d_un.d_val < 1) {
+					if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' contains invalid DT_STRSZ Dynamic Entry! (entry index: %lu)\n" COLOR_RESET, name, i);
+					return false;
+				}
+				dyn_strsz = (size_t)d.d_un.d_val;
+				break;
+			}
+
+			case DT_HASH: {
+				Elf32_Phdr hash_load_phdr = {0};
+				uint64_t hoff = UINT64_MAX;
+				if (!vaddr_to_offset_elf32(data, size, NULL, ehdr->e_phnum, d.d_un.d_ptr, sizeof(Elf32_SysV_HashHdr), &hoff, &hash_load_phdr) || hoff > size) {
+					invalid_hash_entry: {
+						if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' contains invalid DT_HASH Dynamic Entry! (entry index: %lu)\n" COLOR_RESET, name, i);
+						return false;
+					}
+				}
+
+				Elf32_SysV_HashHdr hhdr;
+				memcpy(&hhdr, (uint8_t*)data + hoff, sizeof(hhdr));
+
+				if (hhdr.nbucket < 1 || hhdr.nchain < 1) goto invalid_hash_entry;
+				if (((uint64_t)hhdr.nbucket + hhdr.nchain) > (SIZE_MAX - sizeof(hhdr)) / sizeof(Elf32_Word)) goto invalid_hash_entry;
+				
+				int64_t delta = d.d_un.d_ptr - hash_load_phdr.p_vaddr;
+				if (delta > (int64_t)hash_load_phdr.p_filesz) goto invalid_hash_entry;
+				uint64_t remaining = hash_load_phdr.p_filesz - delta;
+				if (remaining < sizeof(Elf32_SysV_HashHdr) + (sizeof(Elf32_Word)*((uint64_t)hhdr.nbucket+hhdr.nchain))) goto invalid_hash_entry;
+
+				Elf32_Word* buckets = (Elf32_Word*)((uint8_t*)data + hoff + sizeof(hhdr));
+				Elf32_Word* chains = (Elf32_Word*)((uint8_t*)data + hoff + sizeof(hhdr) + (sizeof(Elf32_Word)*hhdr.nbucket));
+
+				for (uint32_t i = 0; i < hhdr.nbucket; i++) {
+					uint32_t steps = 0;
+					Elf32_Word sym = buckets[i];
+
+					if (sym >= hhdr.nchain && sym != 0) goto invalid_hash_entry;
+					while (sym != STN_UNDEF) {
+						if (sym >= hhdr.nchain) goto invalid_hash_entry;
+						if (++steps > hhdr.nchain) goto invalid_hash_entry;
+
+						sym = chains[sym];
+					}
+				}
+
+				found_dyn_hash = true;
+				dyn_symcount = hhdr.nchain;
+				break;
+			}
+
+			case DT_GNU_HASH: {
+				if (found_dyn_hash) break; // Some slibs may contain both, so if one is already validated use that... later code will also ensure to use only whatever comes first
+
+				Elf32_Phdr hash_load_phdr = {0};
+				uint64_t hoff = UINT64_MAX;
+				if (!vaddr_to_offset_elf32(data, size, NULL, ehdr->e_phnum, d.d_un.d_ptr, sizeof(Elf32_GNU_HashHdr), &hoff, &hash_load_phdr) || hoff > size) {
+					invalid_gnu_hash_entry: {
+						if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' contains invalid DT_GNU_HASH Dynamic Entry! (entry index: %lu)\n" COLOR_RESET, name, i);
+						return false;
+					}
+				}
+
+				Elf32_GNU_HashHdr hhdr;
+				memcpy(&hhdr, (uint8_t*)data + hoff, sizeof(hhdr));
+
+				if (hhdr.nbucket < 1 || hhdr.bloom_size < 1 || hhdr.bloom_shift >= (sizeof(Elf32_Word)*8) || (hhdr.bloom_size & (hhdr.bloom_size - 1)) != 0) goto invalid_gnu_hash_entry;
+				
+				int64_t delta = d.d_un.d_ptr - hash_load_phdr.p_vaddr;
+				if (delta > (int64_t)hash_load_phdr.p_filesz) goto invalid_gnu_hash_entry;
+				uint64_t remaining = hash_load_phdr.p_filesz - delta;
+				uint64_t tsz = sizeof(Elf32_GNU_HashHdr) + ((uint64_t)hhdr.bloom_size*sizeof(Elf32_Word)) + ((uint64_t)hhdr.nbucket*sizeof(Elf32_Word));
+				if (remaining < tsz) goto invalid_gnu_hash_entry;
+
+				uint64_t chains_offset = hoff + tsz;
+    			uint64_t chains_remaining = remaining - tsz;
+    			uint64_t chain_count = chains_remaining / sizeof(Elf32_Word);
+
+				Elf32_Word* buckets = (Elf32_Word*)((uint8_t*)data + hoff + sizeof(hhdr) + ((uint64_t)hhdr.bloom_size*sizeof(Elf32_Word)));
+				Elf32_Word* chains = (Elf32_Word*)((uint8_t*)data + chains_offset);
+
+				uint64_t max_symbol = hhdr.symoffset;
+    			uint64_t total_steps = 0;
+				for (uint32_t i = 0; i < hhdr.nbucket; i++) {
+					Elf32_Word sym = buckets[i];
+					if (sym == STN_UNDEF) continue;
+					if (sym < hhdr.symoffset) goto invalid_gnu_hash_entry;
+
+					uint64_t chain_index = (uint64_t)sym - hhdr.symoffset;
+					if (chain_index >= chain_count) goto invalid_gnu_hash_entry;
+
+					for (;;) {
+						if (chain_index >= chain_count) goto invalid_gnu_hash_entry;
+						Elf32_Word chain = chains[chain_index];
+
+						if ((uint64_t)sym > max_symbol) max_symbol = sym;
+						if (++total_steps > chain_count) goto invalid_gnu_hash_entry;
+
+						if (chain & 1) break;
+						if (sym == UINT32_MAX) goto invalid_gnu_hash_entry;
+
+						sym++;
+						chain_index++;
+					}
+				}
+
+				found_dyn_hash = true;
+				dyn_symcount = max_symbol + 1;
+				break;
+			}
+		
+			case DT_NULL: {
+				found_dyn_null = true;
+				break;
+			}
+
+			default: break;
+		}
+	}
+	if (!found_dyn_syment || !found_dyn_hash || !found_dyn_null || dyn_strsz < 1 || dyn_symcount < 1) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' either doesn't contain required Dynamic Entries or doesn't contain any symbols!\n" COLOR_RESET, name);
+		return false;
+	}
+
+	for (Elf32_Xword i = 0; i < phdr_dynamic.p_filesz/sizeof(Elf32_Dyn); i++) {
+		Elf32_Dyn d;
+		memcpy(&d, (uint8_t*)data + phdr_dynamic.p_offset + (i*sizeof(Elf32_Dyn)), sizeof(d));
+
+		if (d.d_tag != DT_STRTAB) continue;
+
+		uint64_t off = 0;
+		if (!vaddr_to_offset_elf32(data, size, NULL, ehdr->e_phnum, d.d_un.d_ptr, dyn_strsz, &off, NULL) || off < 1) {
+			if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' contains invalid DT_STRTAB Dynamic Entry! (entry index: %lu)\n" COLOR_RESET, name, i);
+			return false;
+		}
+
+		dyn_strtab = (char*)((uint8_t*)data + off);
+		found_dyn_strtab = true;
+		break;
+	}
+
+	if (!found_dyn_strtab || !dyn_strtab) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' doesn't contain required String Table Dynamic Entry!\n" COLOR_RESET, name);
+		return false;
+	}
+
+	for (Elf32_Xword i = 0; i < phdr_dynamic.p_filesz/sizeof(Elf32_Dyn); i++) {
+		Elf32_Dyn d;
+		memcpy(&d, (uint8_t*)data + phdr_dynamic.p_offset + (i*sizeof(Elf32_Dyn)), sizeof(d));
+
+		switch (d.d_tag) {
+			case DT_SYMTAB: {
+				uint64_t off = 0;
+				if (!vaddr_to_offset_elf32(data, size, NULL, ehdr->e_phnum, d.d_un.d_ptr, dyn_symcount*sizeof(Elf32_Sym), &off, NULL) || off < 1) {
+					if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' contains invalid DT_SYMTAB Dynamic Entry! (entry index: %lu)\n" COLOR_RESET, name, i);
+					return false;
+				}
+
+				for (size_t sidx = 0; sidx < dyn_symcount; sidx++) {
+					Elf32_Sym s;
+					memcpy(&s, (uint8_t*)data + off + (sidx*sizeof(Elf32_Sym)), sizeof(s));
+
+					switch (s.st_shndx) {
+						case SHN_UNDEF: break;
+						case SHN_ABS: break;
+						case SHN_COMMON: break;
+						default: {
+							if (s.st_shndx < SHN_LORESERVE) break;
+							sym_error: {
+								if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' contains invalid Symbol Entry! (symbol index: %lu)\n" COLOR_RESET, name, sidx);
+								return false;
+							}
+						}
+					}
+
+					switch (ELF32_ST_TYPE(s.st_info)) {
+						case STT_NOTYPE:
+						case STT_OBJECT:
+						case STT_FUNC:
+						case STT_SECTION:
+						case STT_FILE:
+						case STT_COMMON:
+						case STT_TLS:
+						case STT_GNU_IFUNC: break;
+		
+						default: goto sym_error;
+					}
+
+					if (s.st_name >= dyn_strsz) goto sym_error;
+    				size_t remaining = dyn_strsz - s.st_name;
+					if (!memchr(dyn_strtab + s.st_name, '\0', remaining)) goto sym_error;
+				}
+
+				found_dyn_symtab = true;
+				break;
+			}
+
+			default: break;
+		}
+	}
+
+	if (!found_dyn_symtab) {
+		if (print_error) fprintf(stderr, COLOR_RED "Linker Error: ELF32 Shared Library '%s' doesn't contain required Symbol Table Dynamic Entry!\n" COLOR_RESET, name);
+		return false;
+	}
+
 	return true;
 }
 
 __attribute__((unused))
 static bool create_slibs_elf64(char** libs, size_t lib_count, SharedLibrary** sharedlibs, size_t* sharedlibs_count) {
 	if (!libs || lib_count < 1 || !sharedlibs || !sharedlibs_count) return false;
+	*sharedlibs_count = 0;
 
 	for (size_t i = 0; i < lib_count; i++) {
 		size_t flen = 0;
@@ -603,6 +994,41 @@ static bool create_slibs_elf64(char** libs, size_t lib_count, SharedLibrary** sh
 					dynsym_count = hhdr.nchain;
 					break;
 				}
+				case DT_GNU_HASH: {
+					if (dynsym_count > 0) break;
+
+					Elf64_Phdr hash_load_phdr = {0};
+					uint64_t hoff = 0;
+					(void)vaddr_to_offset_elf64(fdata, flen, NULL, eh->e_phnum, d.d_un.d_ptr, sizeof(Elf64_GNU_HashHdr), &hoff, &hash_load_phdr);
+
+					Elf64_GNU_HashHdr hhdr;
+					memcpy(&hhdr, (uint8_t*)fdata + hoff, sizeof(hhdr));
+
+					uint64_t tsz = sizeof(Elf64_GNU_HashHdr) + ((uint64_t)hhdr.bloom_size*sizeof(Elf64_Xword)) + ((uint64_t)hhdr.nbucket*sizeof(Elf64_Word));					
+					uint64_t chains_offset = hoff + tsz;
+
+					Elf64_Word* buckets = (Elf64_Word*)((uint8_t*)fdata + hoff + sizeof(hhdr) + ((uint64_t)hhdr.bloom_size*sizeof(Elf64_Xword)));
+					Elf64_Word* chains = (Elf64_Word*)((uint8_t*)fdata + chains_offset);
+
+					uint64_t max_symbol = hhdr.symoffset;
+					for (uint32_t i = 0; i < hhdr.nbucket; i++) {
+						Elf64_Word sym = buckets[i];
+						if (sym == STN_UNDEF) continue;
+						uint64_t chain_index = (uint64_t)sym - hhdr.symoffset;
+
+						for (;;) {
+							Elf64_Word chain = chains[chain_index];
+							if ((uint64_t)sym > max_symbol) max_symbol = sym;
+							if (chain & 1) break;
+
+							sym++;
+							chain_index++;
+						}
+					}
+
+					dynsym_count = max_symbol + 1;
+					break;
+				}
 
 				default: break;
 			}
@@ -633,7 +1059,27 @@ static bool create_slibs_elf64(char** libs, size_t lib_count, SharedLibrary** sh
 			}
 		}
 
-		(void)dynsym;
+		slib->symbols = (SharedSymbol*)calloc(dynsym_count, sizeof(SharedSymbol));
+		if (!slib->symbols) {
+			free((void*)fdata);
+			perror(COLOR_RED "Linker Error: Memory Allocation Failed!\n" COLOR_RESET);
+			goto cleanup_n_fail;
+		}
+
+		for (size_t sidx = 0; sidx < slib->symbol_count; sidx++) {
+			SharedSymbol* s = &slib->symbols[sidx];
+			if (s->sym.st_shndx == SHN_UNDEF) continue;
+
+			uint8_t bind = ELF64_ST_BIND(s->sym.st_info);
+    		uint8_t visibility = ELF64_ST_VISIBILITY(s->sym.st_other);
+
+			if (bind != STB_GLOBAL && bind != STB_WEAK && bind != STB_GNU_UNIQUE) continue;
+			if (visibility != STV_DEFAULT && visibility != STV_PROTECTED) continue;
+			
+			s->sym = dynsym[sidx];
+			s->name = slib->dynstr + s->sym.st_name;
+			slib->symbol_count++;
+		}
 	}
 
 	return true;

@@ -376,6 +376,7 @@ bool _linker_verify_raw_ofile(const char* name, const char* data, size_t size, b
 
 bool _linker_create_ofiles(char** input_files, size_t input_file_count, ObjectFile** objfiles, size_t* objfile_count, size_t* machine, size_t* class, SectionOrder* order) {
 	if (!input_files || input_file_count < 1 || !objfiles || !objfile_count || !order) return false;
+	*objfile_count = 0;
 
 	// Read all files
     for (size_t i = 0; i < input_file_count; i++) {
