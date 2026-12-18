@@ -38,6 +38,17 @@ typedef struct {
     Elf32_Word bloom_shift;
 } Elf32_GNU_HashHdr;
 
+typedef struct {
+	bool required; // If false, then the linking process doesn't need dynamic linking AKA no need for shared libraries
+
+    PLTEntry* plt_entries;
+    size_t plt_entry_count;
+
+    OutSection* plt;
+    OutSection* gotplt;
+    OutSection* rela_plt;
+} DynamicLinking;
+
 //? It will auto resolve PHDRS if not supplied via argument (phnum must be supplied however). Alongside that it also assumes the validation is done to some extent
 static bool vaddr_to_offset_elf64(const char* data, size_t size, Elf64_Phdr* phdrs, size_t phnum, uint64_t vaddr, uint64_t length, uint64_t* offset, Elf64_Phdr* out_load_phdr) {
 	if (!data || size < sizeof(Elf64_Ehdr) || phnum < 1 || !offset) return false;
@@ -927,7 +938,6 @@ static bool verify_shared_library_elf32(const char* name, const char* data, size
 	return true;
 }
 
-__attribute__((unused))
 static bool create_slibs_elf64(char** libs, size_t lib_count, SharedLibrary** sharedlibs, size_t* sharedlibs_count) {
 	if (!libs || lib_count < 1 || !sharedlibs || !sharedlibs_count) return false;
 	*sharedlibs_count = 0;
@@ -1066,8 +1076,10 @@ static bool create_slibs_elf64(char** libs, size_t lib_count, SharedLibrary** sh
 			goto cleanup_n_fail;
 		}
 
-		for (size_t sidx = 0; sidx < slib->symbol_count; sidx++) {
+		for (size_t sidx = 0; sidx < dynsym_count; sidx++) {
 			SharedSymbol* s = &slib->symbols[sidx];
+			s->sym = dynsym[sidx];
+
 			if (s->sym.st_shndx == SHN_UNDEF) continue;
 
 			uint8_t bind = ELF64_ST_BIND(s->sym.st_info);
@@ -1076,7 +1088,6 @@ static bool create_slibs_elf64(char** libs, size_t lib_count, SharedLibrary** sh
 			if (bind != STB_GLOBAL && bind != STB_WEAK && bind != STB_GNU_UNIQUE) continue;
 			if (visibility != STV_DEFAULT && visibility != STV_PROTECTED) continue;
 			
-			s->sym = dynsym[sidx];
 			s->name = slib->dynstr + s->sym.st_name;
 			slib->symbol_count++;
 		}
@@ -1086,6 +1097,44 @@ static bool create_slibs_elf64(char** libs, size_t lib_count, SharedLibrary** sh
 	cleanup_n_fail: {
 		return false;
 	}
+}
+
+/*
+static bool generate_plt_ir(enum Architecture arch, IRInstruction* out, size_t max_ir_count) {
+	if (!out || max_ir_count < 1) return false;
+
+	const char* reg = NULL;
+	switch (arch) {
+		case x86_64: reg = "rax"; break;
+		case x86: reg = "eax"; break;
+		case ARM32: reg = "r0"; break;
+		case ARM64: reg = "x0"; break;
+		case PVCPU: reg = "g0"; break;
+		default: return false;
+	}
+	if (!reg) return false;
+}
+*/
+
+bool _linker_get_shared_symbol(SharedLibrary* libs, size_t lib_count, const char* name, SharedSymbol* out) {
+	if (!out || !libs || lib_count < 1 || !name) return false;
+
+	for (size_t i = 0; i < lib_count; i++) {
+		SharedLibrary* slib = &libs[i];
+		if (!slib->symbols) continue;
+
+		for (size_t sidx = 0; sidx < slib->symbol_count; sidx++) {
+			SharedSymbol sym = slib->symbols[sidx];
+			if (!sym.name) continue;
+
+			if (strcmp(sym.name, name) == 0) {
+				*out = sym;
+				return true;
+			}
+		}
+	}
+
+	return false;
 }
 
 bool _linker_pac_link_elf64(char* entry, char* outfile, char** input_files, size_t input_file_count, LinkerArgs args) {
@@ -1100,12 +1149,32 @@ bool _linker_pac_link_elf64(char* entry, char* outfile, char** input_files, size
 
     size_t machine;
     if (!_linker_create_ofiles(input_files, input_file_count, &objfiles, &objfile_count, &machine, NULL, &order)) return false;
+
+	// Create Dynamic Linking Requirements
+	DynamicLinking dlink_ctx = {0};
+	dlink_ctx.required = args.libs_to_link && args.libs_to_link_count > 0;
+
+	SharedLibrary* slibs = NULL;
+	size_t slib_count = 0;
+	if (dlink_ctx.required) {
+		if (!create_slibs_elf64(args.libs_to_link, args.libs_to_link_count, &slibs, &slib_count)) {
+			for (size_t i = 0; i < order.count; i++) {
+				if (order.names[i]) free(order.names[i]);
+			}
+			free(order.names);
+
+			_linker_free_objfile(objfiles, objfile_count);
+			return false;
+		}
+	}
     
     size_t total_sections = order.count + 4; // Sections + NULL, SHSTRTAB, SYMTAB, STRTAB
 
     OutSection* outsecs = calloc(order.count, sizeof(OutSection));
 	if (!outsecs) {
 		perror(COLOR_RED "Linker Error: Memory Allocation Failed!\n" COLOR_RESET);
+
+		if (slibs) free(slibs);
 
 		for (size_t i = 0; i < order.count; i++) {
 			if (outsecs[i].buffer) free(outsecs[i].buffer);
@@ -1125,6 +1194,8 @@ bool _linker_pac_link_elf64(char* entry, char* outfile, char** input_files, size
     if (!_linker_precompute_addresses(&order, outsecs, objfiles, objfile_count, &vaddr, &file_off, false)) {
 		perror(COLOR_RED "Linker Error: Memory Allocation Failed!\n" COLOR_RESET);
 
+		if (slibs) free(slibs);
+
         for (size_t i = 0; i < order.count; i++) {
 			if (outsecs[i].buffer) free(outsecs[i].buffer);
 			if (order.names[i]) free(order.names[i]);
@@ -1138,6 +1209,8 @@ bool _linker_pac_link_elf64(char* entry, char* outfile, char** input_files, size
 
 	// Resolve Symbols
 	if (!_linker_resolve_extern_symbols(objfiles, objfile_count)) {
+		if (slibs) free(slibs);
+
 		for (size_t i = 0; i < order.count; i++) {
 			if (outsecs[i].buffer) free(outsecs[i].buffer);
 			if (order.names[i]) free(order.names[i]);
@@ -1154,6 +1227,8 @@ bool _linker_pac_link_elf64(char* entry, char* outfile, char** input_files, size
 	Elf64_Phdr* program_headers = calloc(order.count+1, sizeof(Elf64_Phdr)); // +1 For headers
 	if (!program_headers) {
 		perror(COLOR_RED "Linker Error: Memory Allocation Failed!\n" COLOR_RESET);
+
+		if (slibs) free(slibs);
 
         for (size_t i = 0; i < order.count; i++) {
 			if (outsecs[i].buffer) free(outsecs[i].buffer);
@@ -1272,6 +1347,7 @@ bool _linker_pac_link_elf64(char* entry, char* outfile, char** input_files, size
 		perror(COLOR_RED "Linker Error: Memory Allocation Failed!\n" COLOR_RESET);
 
 		free(program_headers);
+		if (slibs) free(slibs);
 
         for (size_t i = 0; i < order.count; i++) {
 			if (outsecs[i].buffer) free(outsecs[i].buffer);
@@ -1314,6 +1390,7 @@ bool _linker_pac_link_elf64(char* entry, char* outfile, char** input_files, size
 
 		free(shstrtab);
 		free(program_headers);
+		if (slibs) free(slibs);
 
         for (size_t i = 0; i < order.count; i++) {
 			if (outsecs[i].buffer) free(outsecs[i].buffer);
@@ -1354,6 +1431,7 @@ bool _linker_pac_link_elf64(char* entry, char* outfile, char** input_files, size
 		free(strtab);
 		free(shstrtab);
 		free(program_headers);
+		if (slibs) free(slibs);
 
         for (size_t i = 0; i < order.count; i++) {
 			if (outsecs[i].buffer) free(outsecs[i].buffer);
@@ -1589,6 +1667,7 @@ bool _linker_pac_link_elf64(char* entry, char* outfile, char** input_files, size
 		free(strtab);
 		free(shstrtab);
 		free(program_headers);
+		if (slibs) free(slibs);
 
         for (size_t i = 0; i < order.count; i++) {
 			if (outsecs[i].buffer) free(outsecs[i].buffer);
@@ -1615,6 +1694,7 @@ bool _linker_pac_link_elf64(char* entry, char* outfile, char** input_files, size
 		free(outsyms);
 		free(strtab);
 		free(shstrtab);
+		if (slibs) free(slibs);
 
         for (size_t i = 0; i < order.count; i++) {
 			if (outsecs[i].buffer) free(outsecs[i].buffer);
@@ -1711,6 +1791,7 @@ bool _linker_pac_link_elf64(char* entry, char* outfile, char** input_files, size
 	free(outsyms);
 	free(strtab);
 	free(shstrtab);
+	if (slibs) free(slibs);
 
 	for (size_t i = 0; i < order.count; i++) {
 		if (outsecs[i].buffer) free(outsecs[i].buffer);

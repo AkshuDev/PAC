@@ -85,6 +85,16 @@ typedef struct {
 } SharedLibrary;
 
 typedef struct {
+    SharedSymbol* symbol;
+
+	IRInstruction instructions[16]; // 16 Instructions MAX
+	size_t instruction_count;
+
+    size_t plt_idx;
+    size_t got_idx;
+} PLTEntry;
+
+typedef struct {
     char** names;
     size_t count;
 } SectionOrder;

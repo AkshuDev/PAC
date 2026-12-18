@@ -103,7 +103,7 @@ typedef struct {
     PAC_TokenType opcode; // e.g. ASM_MOV
     char* operands[3]; // e.g. "rax", "60"
     size_t operand_count;
-    enum Architecture arch; // e.g. "x86_64"
+    enum Architecture arch; // e.g. "x86_64"	
     uint8_t bytes[16]; // machine code output
     size_t byte_count;
     size_t vaddr;
